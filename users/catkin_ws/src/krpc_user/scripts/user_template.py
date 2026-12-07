@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 # -*- coding:utf-8 -*-
 import json
+import math
 import rospy
 import actionlib
 from platform_msgs.msg import UserLogic
@@ -15,6 +16,7 @@ from ib2_msgs.msg import CtlCommandAction, CtlCommandGoal, CtlCommandResult, Ctl
 # from platform_msgs.msg import UserNodeStatus
 # from sensor_msgs.msg import Image
 # from ib2_msgs.msg import Navigation
+from ib2_msgs.msg import FanStatus, Navigation
 
 
 class UserTemplate:
@@ -33,6 +35,13 @@ class UserTemplate:
 
         # Subscriber
         self.__subscriber_start = rospy.Subscriber('/ib2_user/start', UserLogic, self.__callback_start)  # DO NOT REMOVE THIS LINE
+
+        self.__nav_position = None
+        self.__subscriber_nav = rospy.Subscriber(
+            '/sensor_fusion/navigation', Navigation, self.__callback_nav)
+
+        # FanStatus reports the fan duty values. Int-Ball2 has eight fans.
+        self.__subscriber_fans = rospy.Subscriber('/fan/status', FanStatus, self.__callback_fans)
 
         # Optional subscriber examples.
         # /sensor_fusion/navigation provides the current Int-Ball2 pose, velocity and acceleration.
@@ -81,49 +90,57 @@ class UserTemplate:
                 return int(checkpoint[key])
         return None
 
-    def __resolve_first_checkpoint_target(self):
-        default_target = {
-            'checkpoint_id': 1,
-            'position': [0.0, 0.0, 0.0],
-            'quaternion': [0.0, 0.0, 0.0, 1.0],
-        }
+    def __resolve_checkpoint_targets(self):
         rospy.wait_for_service('/mission/get_checkpoints')
         res = self.__checkpoints()
         rospy.loginfo('get_checkpoints result: success=%s message=%s', res.success, res.message)
         if not res.success:
-            return default_target
+            return []
 
         try:
             payload = json.loads(res.message)
             checkpoints = payload.get('checkpoints', payload.get('Checkpoints', []))
-            checkpoints = [cp for cp in checkpoints if isinstance(cp, dict) and self.__get_checkpoint_id(cp) is not None]
             if not checkpoints:
-                rospy.logwarn('No checkpoints found in payload')
-                return default_target
+                rospy.logerr('No checkpoints found in payload')
+                return []
 
-            checkpoint = min(checkpoints, key=self.__get_checkpoint_id)
-            position = checkpoint.get('position', default_target['position'])
+            targets = []
+            for checkpoint in checkpoints:
+                if not isinstance(checkpoint, dict):
+                    raise ValueError('checkpoint entry is not an object')
+                checkpoint_id = self.__get_checkpoint_id(checkpoint)
+                position = checkpoint.get('position')
+                attitude = checkpoint.get('attitude')
+                quaternion = attitude.get('quaternion') if isinstance(attitude, dict) else None
+                if checkpoint_id is None or not isinstance(position, list) or len(position) < 3:
+                    raise ValueError('checkpoint is missing a valid id or position')
+                if not isinstance(quaternion, list) or len(quaternion) < 4:
+                    raise ValueError('checkpoint %s is missing its target attitude' % checkpoint_id)
 
-            if not (isinstance(position, list) and len(position) >= 3):
-                rospy.logwarn('Invalid checkpoint position format')
-                return default_target
+                target = {
+                    'checkpoint_id': checkpoint_id,
+                    'position': [float(position[i]) for i in range(3)],
+                    'quaternion': [float(quaternion[i]) for i in range(4)],
+                    'is_goal': checkpoint_id == int(payload.get('goalpoint_id', -1)),
+                }
+                score_bands = checkpoint.get('score_bands', [])
+                radii = [float(band['radius']) for band in score_bands
+                         if isinstance(band, dict) and 'radius' in band]
+                target['acceptance_radius'] = max(radii) if radii else 0.3
+                if not all(math.isfinite(value) for value in target['position'] + target['quaternion']):
+                    raise ValueError('checkpoint %s contains a non-finite pose' % checkpoint_id)
+                targets.append(target)
 
-            quaternion = default_target['quaternion']
-            attitude = checkpoint.get('attitude')
-            if isinstance(attitude, dict):
-                attitude_quaternion = attitude.get('quaternion')
-                if isinstance(attitude_quaternion, list) and len(attitude_quaternion) >= 4:
-                    quaternion = attitude_quaternion
-
-            return {
-                'checkpoint_id': self.__get_checkpoint_id(checkpoint),
-                'position': [float(position[0]), float(position[1]), float(position[2])],
-                'quaternion': [float(quaternion[0]), float(quaternion[1]), float(quaternion[2]), float(quaternion[3])],
-            }
+            if len({target['checkpoint_id'] for target in targets}) != len(targets):
+                raise ValueError('duplicate checkpoint IDs in payload')
+            if not any(target['is_goal'] for target in targets):
+                raise ValueError('goal checkpoint is missing from payload')
+            rospy.loginfo('loaded %d checkpoints: %s', len(targets),
+                          [target['checkpoint_id'] for target in targets])
+            return targets
         except Exception as e:
             rospy.logwarn('Failed to parse checkpoints payload: %s', e)
-
-        return default_target
+            return []
 
     def __move_to_checkpoint(self, checkpoint_target):
         position = checkpoint_target['position']
@@ -161,6 +178,88 @@ class UserTemplate:
         finally:
             self.__action_active = False
 
+    def __callback_nav(self, data):
+        p = data.pose.pose.position
+        self.__nav_position = (p.x, p.y, p.z)
+
+    def __wait_for_nav_position(self, timeout=5.0):
+        deadline = rospy.get_time() + timeout
+        rate = rospy.Rate(10)
+        while not rospy.is_shutdown() and rospy.get_time() < deadline:
+            if self.__nav_position is not None:
+                return self.__nav_position
+            rate.sleep()
+        return None
+
+    @staticmethod
+    def __distance(a, b):
+        return math.sqrt(sum((a[i] - b[i]) ** 2 for i in range(3)))
+
+    def __plan_short_route(self, targets, start_position):
+        # Exact shortest straight-line route through the checkpoints, with goal last.
+        goal = next(target for target in targets if target['is_goal'])
+        stops = [target for target in targets if not target['is_goal']]
+        count = len(stops)
+        if count == 0:
+            return [goal], self.__distance(start_position, goal['position'])
+
+        # Held-Karp dynamic programming is small for the 11 non-goal stops on Very Hard.
+        costs = {}
+        for i, target in enumerate(stops):
+            costs[(1 << i, i)] = (self.__distance(start_position, target['position']), None)
+
+        for mask in range(1, 1 << count):
+            for last in range(count):
+                state = costs.get((mask, last))
+                if state is None:
+                    continue
+                current_cost = state[0]
+                for nxt in range(count):
+                    bit = 1 << nxt
+                    if mask & bit:
+                        continue
+                    next_mask = mask | bit
+                    candidate = current_cost + self.__distance(
+                        stops[last]['position'], stops[nxt]['position'])
+                    previous = costs.get((next_mask, nxt))
+                    if previous is None or candidate < previous[0]:
+                        costs[(next_mask, nxt)] = (candidate, last)
+
+        full_mask = (1 << count) - 1
+        best_last = min(
+            range(count),
+            key=lambda i: costs[(full_mask, i)][0] +
+            self.__distance(stops[i]['position'], goal['position']))
+        total_distance = costs[(full_mask, best_last)][0] + self.__distance(
+            stops[best_last]['position'], goal['position'])
+
+        order = []
+        mask = full_mask
+        last = best_last
+        while last is not None:
+            order.append(last)
+            previous = costs[(mask, last)][1]
+            mask ^= 1 << last
+            last = previous
+        order.reverse()
+        route = [stops[i] for i in order] + [goal]
+        return route, total_distance
+
+    def __wait_until_near_checkpoint(self, target, timeout=5.0):
+        deadline = rospy.get_time() + timeout
+        radius = target['acceptance_radius']
+        rate = rospy.Rate(10)
+        while not rospy.is_shutdown() and rospy.get_time() < deadline:
+            position = self.__nav_position
+            if position is not None:
+                distance = self.__distance(position, target['position'])
+                if distance <= radius:
+                    rospy.loginfo('checkpoint %d distance %.3f m (limit %.3f m)',
+                                  target['checkpoint_id'], distance, radius)
+                    return True
+            rate.sleep()
+        return False
+
     def __run_user_flow(self, msg):
         try:
             if not self.__notify_mission_start():
@@ -168,11 +267,31 @@ class UserTemplate:
 
             # USER EDIT AREA: define route planning and game-specific flow here.
             # ***********************************************
-            checkpoint_target = self.__resolve_first_checkpoint_target()
-            if not self.__move_to_checkpoint(checkpoint_target):
+            checkpoint_targets = self.__resolve_checkpoint_targets()
+            if not checkpoint_targets:
+                rospy.logerr('Cannot start route without valid checkpoint data')
                 return
-            if not self.__notify_checkpoint_passed(checkpoint_target['checkpoint_id']):
+            current_position = self.__wait_for_nav_position()
+            if current_position is None:
+                rospy.logerr('Navigation data unavailable; cannot plan checkpoint route')
                 return
+            checkpoint_targets, route_distance = self.__plan_short_route(
+                checkpoint_targets, current_position)
+            rospy.loginfo('shortest straight-line route: %s; estimated distance %.2f m',
+                          [target['checkpoint_id'] for target in checkpoint_targets], route_distance)
+            for checkpoint_target in checkpoint_targets:
+                checkpoint_id = checkpoint_target['checkpoint_id']
+                if rospy.is_shutdown():
+                    return
+                if not self.__move_to_checkpoint(checkpoint_target):
+                    rospy.logerr('Movement to checkpoint %d failed; stopping route', checkpoint_id)
+                    return
+                if not self.__wait_until_near_checkpoint(checkpoint_target):
+                    rospy.logerr('Checkpoint %d is outside its position limit; stopping route', checkpoint_id)
+                    return
+                if not self.__notify_checkpoint_passed(checkpoint_id):
+                    rospy.logerr('Checkpoint %d was not accepted; stopping route', checkpoint_id)
+                    return
             # ***********************************************
 
             if not rospy.is_shutdown():
@@ -200,6 +319,14 @@ class UserTemplate:
     # def __callback_camera_image(self, data):
     #     rospy.loginfo('camera image: width=%d height=%d encoding=%s',
     #                   data.width, data.height, data.encoding)
+
+    def __callback_fans(self, data):
+        duties = list(data.duty.data)
+        if len(duties) != 8:
+            rospy.logwarn('fan status has %d duty values; expected 8', len(duties))
+        if any(not math.isfinite(value) for value in duties):
+            rospy.logwarn('fan status contains a non-finite duty value: %s', duties)
+        rospy.loginfo('fan duty values (fan1..fan%d): %s', len(duties), duties)
 
     def __stop_processing(self, request):
         try:
