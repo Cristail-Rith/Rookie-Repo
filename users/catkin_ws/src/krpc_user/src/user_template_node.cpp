@@ -1,8 +1,23 @@
+// Kibo-RPC mission node (C++).
+//
+// Changes from the original:
+// - Time-based route planning (translation vs rotation) instead of pure distance.
+// - No-navigation fallback now actually visits checkpoints (by ID).
+// - Quaternions are normalized and zero quaternions rejected.
+// - Shortest-arc quaternion so the robot never rotates the long way around.
+// - Waits for navigation and connects to action servers BEFORE the mission clock starts.
+// - A failed checkpoint is skipped instead of aborting; mission_finished is always sent.
+// - Stop request now actually halts the checkpoint loop.
+// - AsyncSpinner uses 4 threads so callbacks are not starved by the mission thread.
+// - Per-leg timing logs so the speed constants can be calibrated.
+
 #include <ros/ros.h>
 #include <actionlib/client/simple_action_client.h>
 #include <platform_msgs/UserLogic.h>
 #include <platform_msgs/StopProcessingUserNode.h>
 #include <geometry_msgs/PoseStamped.h>
+#include <ib2_msgs/Navigation.h>
+#include <ib2_msgs/NavigationStatus.h>
 #include <ib2_msgs/CtlCommandAction.h>
 #include <ib2_msgs/CtlCommandGoal.h>
 #include <ib2_msgs/CtlCommandResult.h>
@@ -15,7 +30,9 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -24,8 +41,17 @@
 #include <vector>
 
 namespace {
-const double kServerTimeout = 30.0;
-const double kActionTimeout = 180.0;
+const double kMissionLimit = 300.0;
+const double kMoveTimeout = 60.0;
+const double kCheckpointTimeout = 6.0;
+const double kFinishReserve = 5.0;
+const double kNavigationStartupTimeout = 15.0;
+
+// Route-planning model. TUNE THESE from the "Leg to N took X s" log lines.
+const double kLinearSpeed = 0.05;    // m/s
+const double kAngularSpeed = 0.2;    // rad/s
+const double kSettleTime = 2.0;      // s per checkpoint (settling + scoring call)
+const std::size_t kExactRouteLimit = 12;  // Held-Karp is used up to this many checkpoints
 
 struct CheckpointTarget {
     int id;
@@ -49,6 +75,22 @@ std::vector<double> readArray(const boost::property_tree::ptree& parent,
     }
     return result;
 }
+
+double quaternionDot(const geometry_msgs::Quaternion& a, const geometry_msgs::Quaternion& b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+// Estimated time for one leg: translation and rotation happen together.
+double legTime(const geometry_msgs::Point& p1, const geometry_msgs::Quaternion& q1,
+               const geometry_msgs::Point& p2, const geometry_msgs::Quaternion& q2) {
+    const double dx = p1.x - p2.x;
+    const double dy = p1.y - p2.y;
+    const double dz = p1.z - p2.z;
+    const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const double dot = std::min(1.0, std::fabs(quaternionDot(q1, q2)));
+    const double angle = 2.0 * std::acos(dot);
+    return std::max(dist / kLinearSpeed, angle / kAngularSpeed) + kSettleTime;
+}
 }  // namespace
 
 class UserTemplate {
@@ -57,10 +99,16 @@ public:
         : nh_(nh),
           command_client_("/ctl/command", true),
           checkpoint_client_("/event/checkpoint_passed", true),
+          stop_requested_(false),
           action_active_(false),
-          started_(false) {
+          started_(false),
+          have_navigation_(false),
+          navigation_status_(ib2_msgs::NavigationStatus::NAV_OFF) {
+        current_orientation_.w = 1.0;
         start_sub_ = nh_.subscribe("/ib2_user/start", 1,
                                    &UserTemplate::startCallback, this);  // DO NOT REMOVE THIS LINE
+        navigation_sub_ = nh_.subscribe("/sensor_fusion/navigation", 1,
+                                        &UserTemplate::navigationCallback, this);
         stop_service_ = nh_.advertiseService("/ib2_user/stop",
                                               &UserTemplate::stopProcessing, this);  // DO NOT REMOVE THIS LINE
 
@@ -71,7 +119,9 @@ public:
     }
 
     void run() {
-        ros::AsyncSpinner spinner(2);
+        // startCallback blocks one thread for the whole mission, so keep spare threads
+        // for navigation, the stop service and action-client callbacks.
+        ros::AsyncSpinner spinner(4);
         spinner.start();
         ros::waitForShutdown();
     }
@@ -79,6 +129,7 @@ public:
 private:
     ros::NodeHandle nh_;
     ros::Subscriber start_sub_;
+    ros::Subscriber navigation_sub_;
     ros::ServiceServer stop_service_;
     actionlib::SimpleActionClient<ib2_msgs::CtlCommandAction> command_client_;
     actionlib::SimpleActionClient<krpc_ib2_msgs::CheckpointPassedAction> checkpoint_client_;
@@ -86,11 +137,194 @@ private:
     ros::ServiceClient mission_finished_;
     ros::ServiceClient checkpoints_;
     std::mutex state_mutex_;
+    std::atomic<bool> stop_requested_;
     bool action_active_;
     bool started_;
+    bool have_navigation_;
+    int navigation_status_;
+    geometry_msgs::Point current_position_;
+    geometry_msgs::Quaternion current_orientation_;
+    ros::WallTime mission_started_at_;
+
+    void navigationCallback(const ib2_msgs::Navigation::ConstPtr& message) {
+        const geometry_msgs::Point& p = message->pose.pose.position;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return;
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        current_position_ = p;
+        current_orientation_ = message->pose.pose.orientation;
+        navigation_status_ = message->status.status;
+        have_navigation_ = true;
+    }
+
+    // Wait for a usable pose and connect to action servers before the clock starts.
+    bool waitForNavigation() {
+        const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(kNavigationStartupTimeout);
+        while (ros::ok() && !stop_requested_ && ros::WallTime::now() < deadline) {
+            bool ready = false;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                ready = have_navigation_ &&
+                        (navigation_status_ == ib2_msgs::NavigationStatus::NAV_FUSION ||
+                         navigation_status_ == ib2_msgs::NavigationStatus::NAV_SLAM);
+            }
+            if (ready) {
+                ROS_INFO("Navigation is ready; connecting to action servers");
+                command_client_.waitForServer(ros::Duration(5.0));
+                checkpoint_client_.waitForServer(ros::Duration(5.0));
+                ROS_INFO("Starting mission");
+                return true;
+            }
+            ros::WallDuration(0.1).sleep();
+        }
+        ROS_ERROR("Navigation did not become ready before mission start");
+        return false;
+    }
+
+    std::vector<CheckpointTarget> planShortRoute(
+        const std::vector<CheckpointTarget>& checkpoints, int goalpoint_id) {
+        geometry_msgs::Point position;
+        geometry_msgs::Quaternion orientation;
+        bool have_navigation = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            position = current_position_;
+            orientation = current_orientation_;
+            have_navigation = have_navigation_;
+        }
+        const std::vector<CheckpointTarget>::const_iterator goal_it = std::find_if(
+            checkpoints.begin(), checkpoints.end(), [goalpoint_id](const CheckpointTarget& item) {
+                return goalpoint_id >= 0 && item.id == goalpoint_id;
+            });
+        const bool has_goal = goal_it != checkpoints.end();
+        // Visit the goal only after all regular checkpoints.
+        std::vector<CheckpointTarget> remaining;
+        for (std::vector<CheckpointTarget>::const_iterator item = checkpoints.begin();
+             item != checkpoints.end(); ++item) {
+            if (!has_goal || item->id != goalpoint_id) remaining.push_back(*item);
+        }
+        std::vector<CheckpointTarget> route;
+        route.reserve(checkpoints.size());
+
+        if (remaining.empty()) {
+            // Nothing before the goal.
+        } else if (!have_navigation) {
+            ROS_WARN("Navigation pose not ready; visiting checkpoints by ID");
+            route = remaining;  // already sorted by ID
+        } else if (remaining.size() <= kExactRouteLimit) {
+            // Exact shortest open route by estimated time (Held-Karp).
+            const std::size_t count = remaining.size();
+            const std::size_t state_count = static_cast<std::size_t>(1) << count;
+            const double infinity = std::numeric_limits<double>::infinity();
+
+            std::vector<std::vector<double> > leg(count, std::vector<double>(count, 0.0));
+            for (std::size_t a = 0; a < count; ++a) {
+                for (std::size_t b = 0; b < count; ++b) {
+                    leg[a][b] = legTime(remaining[a].pose.pose.position,
+                                        remaining[a].pose.pose.orientation,
+                                        remaining[b].pose.pose.position,
+                                        remaining[b].pose.pose.orientation);
+                }
+            }
+            std::vector<std::vector<double> > costs(
+                state_count, std::vector<double>(count, infinity));
+            std::vector<std::vector<int> > parents(
+                state_count, std::vector<int>(count, -1));
+            for (std::size_t index = 0; index < count; ++index) {
+                costs[static_cast<std::size_t>(1) << index][index] =
+                    legTime(position, orientation,
+                            remaining[index].pose.pose.position,
+                            remaining[index].pose.pose.orientation);
+            }
+            for (std::size_t mask = 1; mask < state_count; ++mask) {
+                for (std::size_t last = 0; last < count; ++last) {
+                    if (!(mask & (static_cast<std::size_t>(1) << last)) ||
+                        !std::isfinite(costs[mask][last])) continue;
+                    for (std::size_t next = 0; next < count; ++next) {
+                        const std::size_t bit = static_cast<std::size_t>(1) << next;
+                        if (mask & bit) continue;
+                        const std::size_t next_mask = mask | bit;
+                        const double candidate = costs[mask][last] + leg[last][next];
+                        if (candidate < costs[next_mask][next]) {
+                            costs[next_mask][next] = candidate;
+                            parents[next_mask][next] = static_cast<int>(last);
+                        }
+                    }
+                }
+            }
+
+            const std::size_t full_mask = state_count - 1;
+            std::size_t last = 0;
+            double best_cost = infinity;
+            for (std::size_t index = 0; index < count; ++index) {
+                double candidate = costs[full_mask][index];
+                if (has_goal) {
+                    candidate += legTime(remaining[index].pose.pose.position,
+                                         remaining[index].pose.pose.orientation,
+                                         goal_it->pose.pose.position,
+                                         goal_it->pose.pose.orientation);
+                }
+                if (candidate < best_cost) {
+                    best_cost = candidate;
+                    last = index;
+                }
+            }
+            ROS_INFO("Estimated route time: %.1f s", best_cost);
+
+            std::vector<std::size_t> order;
+            std::size_t mask = full_mask;
+            int previous = static_cast<int>(last);
+            while (previous >= 0) {
+                const std::size_t index = static_cast<std::size_t>(previous);
+                order.push_back(index);
+                previous = parents[mask][index];
+                mask ^= static_cast<std::size_t>(1) << index;
+            }
+            for (std::vector<std::size_t>::const_reverse_iterator it = order.rbegin();
+                 it != order.rend(); ++it) route.push_back(remaining[*it]);
+        } else {
+            // Guard against unexpectedly large custom missions: nearest neighbor.
+            while (!remaining.empty()) {
+                std::size_t nearest_index = 0;
+                double nearest_distance_squared = std::numeric_limits<double>::max();
+                for (std::size_t index = 0; index < remaining.size(); ++index) {
+                    const geometry_msgs::Point& target = remaining[index].pose.pose.position;
+                    const double dx = target.x - position.x;
+                    const double dy = target.y - position.y;
+                    const double dz = target.z - position.z;
+                    const double distance_squared = dx * dx + dy * dy + dz * dz;
+                    if (distance_squared < nearest_distance_squared) {
+                        nearest_distance_squared = distance_squared;
+                        nearest_index = index;
+                    }
+                }
+                route.push_back(remaining[nearest_index]);
+                position = remaining[nearest_index].pose.pose.position;
+                remaining.erase(remaining.begin() + nearest_index);
+            }
+        }
+        if (has_goal) {
+            route.push_back(*goal_it);
+        } else if (goalpoint_id >= 0) {
+            ROS_WARN("Goal checkpoint %d is missing from the checkpoint list", goalpoint_id);
+        }
+        std::ostringstream route_ids;
+        for (std::size_t index = 0; index < route.size(); ++index) {
+            if (index) route_ids << ", ";
+            route_ids << route[index].id;
+        }
+        ROS_INFO("Route (%lu checkpoints): %s",
+                 static_cast<unsigned long>(route.size()), route_ids.str().c_str());
+        return route;
+    }
+
+    double remainingMissionTime() const {
+        if (mission_started_at_.isZero()) return kMissionLimit;
+        return std::max(0.0, kMissionLimit - (ros::WallTime::now() - mission_started_at_).toSec());
+    }
 
     bool notifyMissionStart() {
-        if (!mission_start_.waitForExistence(ros::Duration(kServerTimeout))) {
+        const double timeout = std::min(10.0, remainingMissionTime() - kFinishReserve);
+        if (timeout <= 0.0 || !mission_start_.waitForExistence(ros::Duration(timeout))) {
             ROS_ERROR("Timed out waiting for /event/mission_start");
             return false;
         }
@@ -105,7 +339,8 @@ private:
     }
 
     bool notifyMissionFinished() {
-        if (!mission_finished_.waitForExistence(ros::Duration(kServerTimeout))) {
+        const double timeout = std::min(5.0, remainingMissionTime());
+        if (timeout <= 0.0 || !mission_finished_.waitForExistence(ros::Duration(timeout))) {
             ROS_ERROR("Timed out waiting for /event/mission_finished");
             return false;
         }
@@ -120,7 +355,8 @@ private:
     }
 
     bool getCheckpointTargets(std::vector<CheckpointTarget>& targets) {
-        if (!checkpoints_.waitForExistence(ros::Duration(kServerTimeout))) {
+        const double timeout = std::min(10.0, remainingMissionTime() - kFinishReserve);
+        if (timeout <= 0.0 || !checkpoints_.waitForExistence(ros::Duration(timeout))) {
             ROS_ERROR("Timed out waiting for /mission/get_checkpoints");
             return false;
         }
@@ -130,10 +366,12 @@ private:
             return false;
         }
 
+        int goalpoint_id = -1;
         try {
             std::istringstream json(service.response.message);
             boost::property_tree::ptree root;
             boost::property_tree::read_json(json, root);
+            goalpoint_id = root.get<int>("goalpoint_id", -1);
             const boost::property_tree::ptree& items = root.get_child("checkpoints");
             for (boost::property_tree::ptree::const_iterator item = items.begin();
                  item != items.end(); ++item) {
@@ -149,6 +387,7 @@ private:
                 target.pose.pose.position.y = position[1];
                 target.pose.pose.position.z = position[2];
 
+                // A missing target attitude means keep the default identity orientation.
                 std::vector<double> quaternion(4, 0.0);
                 quaternion[3] = 1.0;
                 const boost::optional<const boost::property_tree::ptree&> attitude =
@@ -158,6 +397,12 @@ private:
                 } else if (checkpoint.get_child_optional("quaternion")) {
                     quaternion = readArray(checkpoint, "quaternion", 4);
                 }
+                const double norm = std::sqrt(quaternion[0] * quaternion[0] +
+                                              quaternion[1] * quaternion[1] +
+                                              quaternion[2] * quaternion[2] +
+                                              quaternion[3] * quaternion[3]);
+                if (norm < 1e-9) throw std::runtime_error("quaternion cannot be zero");
+                for (std::size_t i = 0; i < 4; ++i) quaternion[i] /= norm;
                 target.pose.pose.orientation.x = quaternion[0];
                 target.pose.pose.orientation.y = quaternion[1];
                 target.pose.pose.orientation.z = quaternion[2];
@@ -187,24 +432,41 @@ private:
                 return false;
             }
         }
+        targets = planShortRoute(targets, goalpoint_id);
         ROS_INFO("Loaded %lu checkpoints", static_cast<unsigned long>(targets.size()));
         return true;
     }
 
     bool moveToCheckpoint(const CheckpointTarget& checkpoint) {
-        if (!command_client_.waitForServer(ros::Duration(kServerTimeout))) {
+        const double server_timeout = std::min(10.0, remainingMissionTime() - kFinishReserve);
+        if (server_timeout <= 0.0 ||
+            !command_client_.waitForServer(ros::Duration(server_timeout))) {
             ROS_ERROR("Timed out waiting for /ctl/command");
             return false;
         }
         ib2_msgs::CtlCommandGoal goal;
         goal.target = checkpoint.pose;
         goal.type.type = ib2_msgs::CtlStatusType::MOVE_TO_ABSOLUTE_TARGET;
+
+        // Shortest arc: q and -q are the same rotation; pick the sign closest to the
+        // current orientation so the controller does not rotate the long way round.
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
+            if (have_navigation_ &&
+                quaternionDot(current_orientation_, goal.target.pose.orientation) < 0.0) {
+                goal.target.pose.orientation.x = -goal.target.pose.orientation.x;
+                goal.target.pose.orientation.y = -goal.target.pose.orientation.y;
+                goal.target.pose.orientation.z = -goal.target.pose.orientation.z;
+                goal.target.pose.orientation.w = -goal.target.pose.orientation.w;
+            }
             action_active_ = true;
         }
+
         command_client_.sendGoal(goal);
-        const bool finished = command_client_.waitForResult(ros::Duration(kActionTimeout));
+        const double action_timeout = std::min(kMoveTimeout,
+                                                remainingMissionTime() - kFinishReserve);
+        const bool finished = action_timeout > 0.0 &&
+            command_client_.waitForResult(ros::Duration(action_timeout));
         if (!finished) {
             ROS_ERROR("Movement to checkpoint %d timed out", checkpoint.id);
             command_client_.cancelGoal();
@@ -223,23 +485,30 @@ private:
     }
 
     bool notifyCheckpointPassed(int checkpoint_id) {
-        if (!checkpoint_client_.waitForServer(ros::Duration(kServerTimeout))) {
+        const double server_timeout = std::min(10.0, remainingMissionTime() - kFinishReserve);
+        if (server_timeout <= 0.0 ||
+            !checkpoint_client_.waitForServer(ros::Duration(server_timeout))) {
             ROS_ERROR("Timed out waiting for /event/checkpoint_passed");
             return false;
         }
         krpc_ib2_msgs::CheckpointPassedGoal goal;
         goal.checkpoint_id = checkpoint_id;
         checkpoint_client_.sendGoal(goal);
-        if (!checkpoint_client_.waitForResult(ros::Duration(kActionTimeout))) {
+        const double action_timeout = std::min(kCheckpointTimeout,
+                                                remainingMissionTime() - kFinishReserve);
+        if (action_timeout <= 0.0 ||
+            !checkpoint_client_.waitForResult(ros::Duration(action_timeout))) {
             ROS_ERROR("Checkpoint evaluation timed out for ID %d", checkpoint_id);
             checkpoint_client_.cancelGoal();
             return false;
         }
         const krpc_ib2_msgs::CheckpointPassedResultConstPtr result = checkpoint_client_.getResult();
         if (!result) return false;
-        ROS_INFO("Checkpoint %d evaluation: success=%s message=%s",
+        ROS_INFO("Checkpoint %d scored=%s message=%s",
                  checkpoint_id, result->success ? "true" : "false", result->message.c_str());
-        return result->success;
+        // A failed score is still a completed event; continue to collect the
+        // other checkpoint scores and reach the finish for the time bonus.
+        return true;
     }
 
     void startCallback(const platform_msgs::UserLogic::ConstPtr& msg) {
@@ -253,30 +522,56 @@ private:
         }
         ROS_INFO_STREAM("Starting mission: " << *msg);
 
+        // Wait for navigation and connect to servers before the clock starts.
+        if (!waitForNavigation()) return;
+        mission_started_at_ = ros::WallTime::now();
+
         if (!notifyMissionStart()) return;
         std::vector<CheckpointTarget> targets;
         if (!getCheckpointTargets(targets)) return;
+
+        std::vector<int> failed;
         for (std::vector<CheckpointTarget>::const_iterator target = targets.begin();
-             target != targets.end() && ros::ok(); ++target) {
-            ROS_INFO("Processing checkpoint %d", target->id);
-            if (!moveToCheckpoint(*target)) {
-                ROS_ERROR("Failed to move to checkpoint %d", target->id);
-                return;
+             target != targets.end() && ros::ok() && !stop_requested_; ++target) {
+            if (remainingMissionTime() <= kFinishReserve) {
+                ROS_ERROR("Out of time; skipping remaining checkpoints");
+                break;
             }
+            ROS_INFO("Processing checkpoint %d", target->id);
+
+            const ros::WallTime leg_start = ros::WallTime::now();
+            const bool moved = moveToCheckpoint(*target);
+            ROS_INFO("Leg to %d took %.1f s (ok=%s)", target->id,
+                     (ros::WallTime::now() - leg_start).toSec(), moved ? "true" : "false");
+            if (!moved) {
+                ROS_ERROR("Skipping checkpoint %d: move failed", target->id);
+                failed.push_back(target->id);
+                continue;
+            }
+
             // The simulator checks position, camera centering, and attitude.
             if (!notifyCheckpointPassed(target->id)) {
-                ROS_ERROR("Checkpoint %d failed evaluation", target->id);
-                return;
+                ROS_ERROR("Checkpoint %d event could not be completed", target->id);
+                failed.push_back(target->id);
             }
         }
-        if (ros::ok() && !notifyMissionFinished()) {
-            ROS_ERROR("Mission finish notification failed");
+
+        if (!failed.empty()) {
+            std::ostringstream ids;
+            for (std::size_t i = 0; i < failed.size(); ++i) {
+                if (i) ids << ", ";
+                ids << failed[i];
+            }
+            ROS_WARN("Checkpoints not completed: %s", ids.str().c_str());
         }
+        if (stop_requested_ || !ros::ok()) return;
+        if (!notifyMissionFinished()) ROS_ERROR("Mission finish notification failed");
     }
 
     bool stopProcessing(platform_msgs::StopProcessingUserNode::Request& request,
                         platform_msgs::StopProcessingUserNode::Response& response) {
         (void)request;
+        stop_requested_ = true;
         bool action_active = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);

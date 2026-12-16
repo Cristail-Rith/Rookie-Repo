@@ -5,59 +5,92 @@
 import json
 import math
 import threading
+import time
 
 import actionlib
 import rospy
 from geometry_msgs.msg import PoseStamped
+from ib2_msgs.msg import CtlCommandAction, CtlCommandGoal, CtlCommandResult, CtlStatusType
+from ib2_msgs.msg import Navigation, NavigationStatus
 from platform_msgs.msg import UserLogic
 from platform_msgs.srv import StopProcessingUserNode, StopProcessingUserNodeResponse
 from krpc_ib2_msgs.msg import CheckpointPassedAction, CheckpointPassedGoal
 from krpc_ib2_msgs.srv import CheckPoints, MissionFinished, MissionStart
-from ib2_msgs.msg import CtlCommandAction, CtlCommandGoal, CtlCommandResult, CtlStatusType
 
 
 class UserTemplate:
     """ROS node that starts, performs, and reports the mission flow."""
 
-    SERVER_TIMEOUT = 30.0
-    ACTION_TIMEOUT = 180.0
+    MISSION_LIMIT = 300.0
+    MOVE_TIMEOUT = 60.0
+    CHECKPOINT_TIMEOUT = 6.0
+    FINISH_RESERVE = 5.0
+    NAVIGATION_STARTUP_TIMEOUT = 15.0
+    ROUTE_LINEAR_SPEED = 0.05
+    ROUTE_ANGULAR_SPEED = 0.2
+    ROUTE_SETTLE_TIME = 2.0
+    READY_NAVIGATION_STATES = (
+        NavigationStatus.NAV_FUSION,
+        NavigationStatus.NAV_SLAM,
+    )
 
     def __init__(self):
         rospy.init_node('krpc_user')
 
-        self._command = actionlib.SimpleActionClient('/ctl/command', CtlCommandAction)
         self._checkpoint_client = actionlib.SimpleActionClient(
             '/event/checkpoint_passed', CheckpointPassedAction)
+        self._command_client = actionlib.SimpleActionClient(
+            '/ctl/command', CtlCommandAction)
 
         self._mission_start = rospy.ServiceProxy('/event/mission_start', MissionStart)
         self._mission_finished = rospy.ServiceProxy('/event/mission_finished', MissionFinished)
         self._checkpoints = rospy.ServiceProxy('/mission/get_checkpoints', CheckPoints)
+
+        self._state_lock = threading.Lock()
+        self._started = False
+        self._action_active = False
+        self._stop_requested = False
+        self._mission_started_at = None
+        self._current_position = None
+        self._current_orientation = None
+        self._navigation_status = NavigationStatus.NAV_OFF
+        self._navigation_subscriber = rospy.Subscriber(
+            '/sensor_fusion/navigation', Navigation, self._callback_navigation)
 
         self._start_subscriber = rospy.Subscriber(
             '/ib2_user/start', UserLogic, self._callback_start)  # DO NOT REMOVE THIS LINE
         self._stop_server = rospy.Service(
             '/ib2_user/stop', StopProcessingUserNode, self._stop_processing)  # DO NOT REMOVE THIS LINE
 
-        self._state_lock = threading.Lock()
-        self._started = False
-        self._action_active = False
         rospy.set_param('/ib2_user/ready', True)  # DO NOT REMOVE THIS LINE
 
-    @staticmethod
-    def _wait_for_server(name, wait_function):
-        if not wait_function(rospy.Duration(UserTemplate.SERVER_TIMEOUT)):
+    def _remaining_time(self):
+        if self._mission_started_at is None:
+            return self.MISSION_LIMIT
+        return max(0.0, self.MISSION_LIMIT - (time.monotonic() - self._mission_started_at))
+
+    def _wait_for_server(self, name, wait_function, reserve=0.0):
+        timeout = min(10.0, self._remaining_time() - reserve)
+        if timeout <= 0.0 or not wait_function(rospy.Duration(timeout)):
             rospy.logerr('Timed out waiting for %s', name)
             return False
         return True
 
     def _notify_mission_start(self):
-        rospy.wait_for_service('/event/mission_start', timeout=self.SERVER_TIMEOUT)
+        timeout = min(10.0, self._remaining_time() - self.FINISH_RESERVE)
+        if timeout <= 0.0:
+            return False
+        rospy.wait_for_service('/event/mission_start', timeout=timeout)
         response = self._mission_start()
         rospy.loginfo('mission_start: success=%s message=%s', response.success, response.message)
         return response.success
 
     def _notify_mission_finished(self):
-        rospy.wait_for_service('/event/mission_finished', timeout=self.SERVER_TIMEOUT)
+        timeout = min(5.0, self._remaining_time())
+        if timeout <= 0.0:
+            rospy.logerr('Mission deadline reached before finish notification')
+            return False
+        rospy.wait_for_service('/event/mission_finished', timeout=timeout)
         response = self._mission_finished()
         rospy.loginfo('mission_finished: success=%s message=%s', response.success, response.message)
         return response.success
@@ -88,15 +121,29 @@ class UserTemplate:
         if quaternion is None:
             quaternion = [0.0, 0.0, 0.0, 1.0]
         quaternion = self._number_list(quaternion, 4, 'attitude.quaternion')
+        quaternion_norm = math.sqrt(sum(value * value for value in quaternion))
+        if quaternion_norm < 1e-9:
+            raise ValueError('attitude.quaternion cannot be a zero quaternion')
+        quaternion = [value / quaternion_norm for value in quaternion]
+
+        marker_pose = checkpoint.get('marker_pose') or {}
+        marker_position = None
+        if isinstance(marker_pose, dict) and marker_pose.get('position') is not None:
+            marker_position = self._number_list(
+                marker_pose.get('position'), 3, 'marker_pose.position')
 
         return {
             'checkpoint_id': int(checkpoint_id),
             'position': position,
             'quaternion': quaternion,
+            'marker_position': marker_position,
         }
 
     def _get_checkpoint_targets(self):
-        rospy.wait_for_service('/mission/get_checkpoints', timeout=self.SERVER_TIMEOUT)
+        timeout = min(10.0, self._remaining_time() - self.FINISH_RESERVE)
+        if timeout <= 0.0:
+            raise RuntimeError('mission deadline reached before checkpoint lookup')
+        rospy.wait_for_service('/mission/get_checkpoints', timeout=timeout)
         response = self._checkpoints()
         rospy.loginfo('get_checkpoints: success=%s message=%s', response.success, response.message)
         if not response.success:
@@ -116,50 +163,191 @@ class UserTemplate:
         ids = [target['checkpoint_id'] for target in targets]
         if len(ids) != len(set(ids)):
             raise ValueError('checkpoint response contains duplicate checkpoint IDs')
-        rospy.loginfo('Mission route contains %d checkpoints: %s', len(targets), ids)
-        return targets
+        goalpoint_id = payload.get('goalpoint_id')
+        if goalpoint_id is not None:
+            goalpoint_id = int(goalpoint_id)
+        return self._plan_short_route(targets, goalpoint_id)
+
+    def _callback_navigation(self, message):
+        position = message.pose.pose.position
+        coordinates = (position.x, position.y, position.z)
+        if not all(math.isfinite(value) for value in coordinates):
+            return
+        with self._state_lock:
+            self._current_position = coordinates
+            orientation = message.pose.pose.orientation
+            self._current_orientation = (
+                orientation.x, orientation.y, orientation.z, orientation.w)
+            self._navigation_status = message.status.status
+
+    def _wait_for_navigation(self):
+        """Wait for a usable pose before starting the scored mission clock."""
+        deadline = time.monotonic() + self.NAVIGATION_STARTUP_TIMEOUT
+        while not rospy.is_shutdown() and time.monotonic() < deadline:
+            with self._state_lock:
+                ready = (self._current_position is not None and
+                         self._navigation_status in self.READY_NAVIGATION_STATES)
+            if ready:
+                rospy.loginfo('Navigation is ready; starting mission')
+                return True
+            time.sleep(0.1)
+        rospy.logerr('Navigation did not become ready before mission start')
+        return False
+
+    def _plan_short_route(self, checkpoints, goalpoint_id=None):
+        """Minimize estimated movement time while visiting every checkpoint once."""
+        with self._state_lock:
+            current_position = self._current_position
+            current_orientation = self._current_orientation
+
+        goal = next((item for item in checkpoints
+                     if item['checkpoint_id'] == goalpoint_id), None)
+        remaining = [item for item in checkpoints if item is not goal]
+        if goalpoint_id is not None and goal is None:
+            rospy.logwarn('Goal checkpoint %d is missing from the checkpoint list', goalpoint_id)
+
+        def leg_time(left_position, left_orientation, right_position, right_orientation):
+            distance = math.sqrt(sum(
+                (left_position[axis] - right_position[axis]) ** 2
+                for axis in range(3)))
+            dot = abs(sum(left_orientation[index] * right_orientation[index]
+                          for index in range(4)))
+            angle = 2.0 * math.acos(min(1.0, dot))
+            return max(distance / self.ROUTE_LINEAR_SPEED,
+                       angle / self.ROUTE_ANGULAR_SPEED) + self.ROUTE_SETTLE_TIME
+
+        if not remaining:
+            route = []
+        elif current_position is None:
+            rospy.logwarn('Navigation pose not ready; visiting checkpoints by ID')
+            route = sorted(remaining, key=lambda item: item['checkpoint_id'])
+        elif len(remaining) <= 15:
+            # Estimate each leg by the slower of translation and rotation. This
+            # makes the route account for camera/body reorientation as well as distance.
+            count = len(remaining)
+            start_orientation = current_orientation or [0.0, 0.0, 0.0, 1.0]
+            start_costs = [leg_time(current_position, start_orientation,
+                                    item['position'], item['quaternion'])
+                           for item in remaining]
+            leg_costs = [[leg_time(left['position'], left['quaternion'],
+                                   right['position'], right['quaternion'])
+                          for right in remaining] for left in remaining]
+            costs = {}
+            parents = {}
+            for index in range(count):
+                mask = 1 << index
+                costs[(mask, index)] = start_costs[index]
+                parents[(mask, index)] = None
+
+            for mask in range(1, 1 << count):
+                for last in range(count):
+                    state = (mask, last)
+                    current_cost = costs.get(state)
+                    if current_cost is None:
+                        continue
+                    for next_index in range(count):
+                        next_bit = 1 << next_index
+                        if mask & next_bit:
+                            continue
+                        next_state = (mask | next_bit, next_index)
+                        next_cost = current_cost + leg_costs[last][next_index]
+                        if next_cost < costs.get(next_state, float('inf')):
+                            costs[next_state] = next_cost
+                            parents[next_state] = last
+
+            full_mask = (1 << count) - 1
+            last = min(
+                range(count),
+                key=lambda index: costs[(full_mask, index)] + (
+                    leg_time(remaining[index]['position'], remaining[index]['quaternion'],
+                             goal['position'], goal['quaternion']) if goal is not None else 0.0))
+            order = []
+            mask = full_mask
+            while last is not None:
+                order.append(last)
+                previous = parents[(mask, last)]
+                mask ^= 1 << last
+                last = previous
+            route = [remaining[index] for index in reversed(order)]
+        else:
+            # Guard against unexpectedly large custom missions.
+            route = []
+            while remaining:
+                orientation = current_orientation or [0.0, 0.0, 0.0, 1.0]
+                next_checkpoint = min(remaining, key=lambda item: leg_time(
+                    current_position, orientation, item['position'], item['quaternion']))
+                route.append(next_checkpoint)
+                remaining.remove(next_checkpoint)
+                current_position = next_checkpoint['position']
+                current_orientation = next_checkpoint['quaternion']
+
+        if goal is not None:
+            route.append(goal)
+
+        rospy.loginfo('Short route (%d checkpoints): %s', len(route),
+                      [item['checkpoint_id'] for item in route])
+        return route
 
     def _move_to_checkpoint(self, checkpoint):
-        if not self._wait_for_server('/ctl/command', self._command.wait_for_server):
+        checkpoint_id = checkpoint['checkpoint_id']
+        timeout = min(self.MOVE_TIMEOUT,
+                      self._remaining_time() - self.FINISH_RESERVE)
+        if timeout <= 0.0:
+            return False
+        if not self._wait_for_server('/ctl/command', self._command_client.wait_for_server,
+                                     reserve=self.FINISH_RESERVE):
             return False
 
-        position = checkpoint['position']
-        quaternion = checkpoint['quaternion']
         target = PoseStamped()
+        target.header.stamp = rospy.Time.now()
         target.header.frame_id = 'iss_body'
-        target.pose.position.x, target.pose.position.y, target.pose.position.z = position
+        target.pose.position.x, target.pose.position.y, target.pose.position.z = checkpoint['position']
         (target.pose.orientation.x, target.pose.orientation.y,
-         target.pose.orientation.z, target.pose.orientation.w) = quaternion
+         target.pose.orientation.z, target.pose.orientation.w) = checkpoint['quaternion']
+        with self._state_lock:
+            current = self._current_orientation
+            if current is not None and sum(current[i] * checkpoint['quaternion'][i]
+                                           for i in range(4)) < 0.0:
+                target.pose.orientation.x *= -1.0
+                target.pose.orientation.y *= -1.0
+                target.pose.orientation.z *= -1.0
+                target.pose.orientation.w *= -1.0
+            self._action_active = True
 
         goal = CtlCommandGoal()
         goal.target = target
-        goal.type = CtlStatusType(type=CtlStatusType.MOVE_TO_ABSOLUTE_TARGET)
-
-        rospy.loginfo('Moving to checkpoint %d at (%.3f, %.3f, %.3f)',
-                      checkpoint['checkpoint_id'], *position)
+        goal.type.type = CtlStatusType.MOVE_TO_ABSOLUTE_TARGET
+        rospy.loginfo('Moving robot to checkpoint %d while aiming camera at marker',
+                      checkpoint_id)
+        self._command_client.send_goal(goal)
+        timeout = min(self.MOVE_TIMEOUT,
+                      self._remaining_time() - self.FINISH_RESERVE)
         with self._state_lock:
-            self._action_active = True
+            stop_requested = self._stop_requested
         try:
-            self._command.send_goal(goal)
-            if not self._command.wait_for_result(rospy.Duration(self.ACTION_TIMEOUT)):
-                rospy.logerr('Movement to checkpoint %d timed out', checkpoint['checkpoint_id'])
-                self._command.cancel_goal()
+            if stop_requested or timeout <= 0.0 or not self._command_client.wait_for_result(
+                    rospy.Duration(timeout)):
+                rospy.logerr('Movement to checkpoint %d timed out or was stopped', checkpoint_id)
+                self._command_client.cancel_goal()
                 return False
-            result = self._command.get_result()
+            result = self._command_client.get_result()
             success = result is not None and result.type == CtlCommandResult.TERMINATE_SUCCESS
-            rospy.loginfo('Movement result for checkpoint %d: %s',
-                          checkpoint['checkpoint_id'], result)
+            if not success:
+                rospy.logerr('Controller did not reach checkpoint %d successfully', checkpoint_id)
             return success
         finally:
             with self._state_lock:
                 self._action_active = False
 
     def _notify_checkpoint_passed(self, checkpoint_id):
-        if not self._wait_for_server('/event/checkpoint_passed', self._checkpoint_client.wait_for_server):
+        if not self._wait_for_server('/event/checkpoint_passed', self._checkpoint_client.wait_for_server,
+                                     reserve=self.FINISH_RESERVE):
             return False
         goal = CheckpointPassedGoal(checkpoint_id=checkpoint_id)
         self._checkpoint_client.send_goal(goal)
-        if not self._checkpoint_client.wait_for_result(rospy.Duration(self.ACTION_TIMEOUT)):
+        timeout = min(self.CHECKPOINT_TIMEOUT,
+                      self._remaining_time() - self.FINISH_RESERVE)
+        if timeout <= 0.0 or not self._checkpoint_client.wait_for_result(rospy.Duration(timeout)):
             rospy.logerr('Checkpoint evaluation timed out for checkpoint %d', checkpoint_id)
             self._checkpoint_client.cancel_goal()
             return False
@@ -167,16 +355,32 @@ class UserTemplate:
         if result is None:
             rospy.logerr('Checkpoint %d returned no result', checkpoint_id)
             return False
-        rospy.loginfo('Checkpoint %d evaluation: success=%s message=%s',
+        # A low score is still a completed checkpoint event. Keep going so one
+        # imperfect pass does not prevent scoring the remaining checkpoints.
+        rospy.loginfo('Checkpoint %d scored=%s message=%s',
                       checkpoint_id, result.success, result.message)
-        return result.success
+        return True
 
     def _run_mission(self):
+        if not self._wait_for_navigation():
+            raise RuntimeError('navigation is not ready')
+        if not self._wait_for_server('/ctl/command', self._command_client.wait_for_server,
+                                     reserve=self.FINISH_RESERVE):
+            raise RuntimeError('movement controller is unavailable')
+        if not self._wait_for_server('/event/checkpoint_passed',
+                                     self._checkpoint_client.wait_for_server,
+                                     reserve=self.FINISH_RESERVE):
+            raise RuntimeError('checkpoint evaluator is unavailable')
+
+        # Start the five-minute budget with the simulator's mission-start event.
+        self._mission_started_at = time.monotonic()
         if not self._notify_mission_start():
             raise RuntimeError('mission start was rejected')
 
         checkpoints = self._get_checkpoint_targets()
         for checkpoint in checkpoints:
+            if self._remaining_time() <= self.FINISH_RESERVE:
+                raise RuntimeError('mission deadline reached before all checkpoints were processed')
             if rospy.is_shutdown():
                 return False
             checkpoint_id = checkpoint['checkpoint_id']
@@ -184,7 +388,7 @@ class UserTemplate:
                 raise RuntimeError('could not move to checkpoint %d' % checkpoint_id)
             # The simulator evaluates position, camera centering, and attitude here.
             if not self._notify_checkpoint_passed(checkpoint_id):
-                raise RuntimeError('checkpoint %d did not pass evaluation' % checkpoint_id)
+                raise RuntimeError('checkpoint %d event could not be completed' % checkpoint_id)
 
         if rospy.is_shutdown():
             return False
@@ -208,8 +412,9 @@ class UserTemplate:
         try:
             with self._state_lock:
                 action_active = self._action_active
+                self._stop_requested = True
             if action_active:
-                self._command.cancel_goal()
+                self._command_client.cancel_goal()
             if self._checkpoint_client.get_state() in (0, 1, 6, 7):
                 self._checkpoint_client.cancel_goal()
             rospy.loginfo('Stopped user mission processing')
