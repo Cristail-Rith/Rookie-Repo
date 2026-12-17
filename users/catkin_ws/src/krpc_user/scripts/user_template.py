@@ -4,6 +4,7 @@
 
 import json
 import math
+import os
 import threading
 import time
 
@@ -24,7 +25,13 @@ class UserTemplate:
     MISSION_LIMIT = 300.0
     MOVE_TIMEOUT = 60.0
     CHECKPOINT_TIMEOUT = 6.0
-    FINISH_RESERVE = 5.0
+    FINISH_RESERVE = 8.0
+    CHECKPOINT_EVENT_RESERVE = 2.0
+    MOVE_TIMEOUT_SCALE = 1.25
+    MIN_MOVE_TIMEOUT = 3.0
+    MAX_MOVE_RETRIES = 1
+    MAX_SCORE_CORRECTIONS = 1
+    SCORE_RETRY_SLACK = 3.0
     NAVIGATION_STARTUP_TIMEOUT = 15.0
     ROUTE_LINEAR_SPEED = 0.05
     ROUTE_ANGULAR_SPEED = 0.2
@@ -54,8 +61,10 @@ class UserTemplate:
         self._started = False
         self._action_active = False
         self._command_safe = True
+        self._checkpoint_safe = True
         self._stop_requested = False
         self._mission_started_at = None
+        self._sim_mode = os.getenv('SIM_MODE', 'regular').strip().lower()
         self._current_position = None
         self._current_orientation = None
         self._linear_speed = None
@@ -76,8 +85,8 @@ class UserTemplate:
             return self.MISSION_LIMIT
         return max(0.0, self.MISSION_LIMIT - (time.monotonic() - self._mission_started_at))
 
-    def _wait_for_server(self, name, wait_function, reserve=0.0):
-        timeout = min(10.0, self._remaining_time() - reserve)
+    def _wait_for_server(self, name, wait_function, reserve=0.0, max_wait=10.0):
+        timeout = min(max_wait, self._remaining_time() - reserve)
         if timeout <= 0.0 or not wait_function(rospy.Duration(timeout)):
             rospy.logerr('Timed out waiting for %s', name)
             return False
@@ -111,6 +120,26 @@ class UserTemplate:
             raise ValueError('%s contains a non-finite number' % field_name)
         return numbers
 
+    @staticmethod
+    def _parse_bands(raw_bands, attitude=False):
+        bands = []
+        if not isinstance(raw_bands, list):
+            return bands
+        for item in raw_bands:
+            if not isinstance(item, dict):
+                continue
+            key = 'angle' if attitude else 'radius'
+            fallback = item.get('threshold', item.get('distance') if not attitude else None)
+            threshold = item.get(key, item.get('margin', fallback))
+            level = item.get('level', item.get('score', item.get('point', item.get('points'))))
+            try:
+                threshold, level = float(threshold), int(level)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(threshold) and threshold >= 0.0:
+                bands.append((threshold, level))
+        return sorted(bands, key=lambda item: item[0])
+
     def _parse_checkpoint(self, checkpoint):
         checkpoint_id = checkpoint.get(
             'checkpoint_id', checkpoint.get('checkpointid', checkpoint.get('id')))
@@ -139,11 +168,20 @@ class UserTemplate:
             marker_position = self._number_list(
                 marker_pose.get('position'), 3, 'marker_pose.position')
 
+        distance_bands = self._parse_bands(
+            checkpoint.get('score_bands', checkpoint.get('bands')))
+        attitude_data = attitude
+        centering_bands = self._parse_bands(attitude_data.get('centering_bands'), attitude=True)
+        roll_bands = self._parse_bands(attitude_data.get('roll_bands'), attitude=True)
+
         return {
             'checkpoint_id': int(checkpoint_id),
             'position': position,
             'quaternion': quaternion,
             'marker_position': marker_position,
+            'distance_bands': distance_bands or [(0.2, 3), (0.4, 2), (0.6, 1)],
+            'centering_bands': centering_bands,
+            'roll_bands': roll_bands,
         }
 
     def _get_checkpoint_targets(self):
@@ -201,6 +239,155 @@ class UserTemplate:
             self._linear_speed = math.sqrt(linear.x ** 2 + linear.y ** 2 + linear.z ** 2)
             self._angular_speed = math.sqrt(angular.x ** 2 + angular.y ** 2 + angular.z ** 2)
             self._navigation_status = message.status.status
+
+    @staticmethod
+    def _normalize_quaternion(quaternion):
+        norm = math.sqrt(sum(value * value for value in quaternion))
+        if norm <= 1e-9:
+            return [0.0, 0.0, 0.0, 1.0]
+        return [value / norm for value in quaternion]
+
+    @staticmethod
+    def _unit_vector(vector):
+        norm = math.sqrt(sum(value * value for value in vector))
+        if norm <= 1e-9:
+            return [0.0, 0.0, 0.0]
+        return [value / norm for value in vector]
+
+    @staticmethod
+    def _rotate_vector(vector, quaternion):
+        x, y, z, w = quaternion
+        vx, vy, vz = vector
+        return [
+            (w*w + x*x - y*y - z*z)*vx + 2.0*(x*y - w*z)*vy + 2.0*(x*z + w*y)*vz,
+            2.0*(x*y + w*z)*vx + (w*w - x*x + y*y - z*z)*vy + 2.0*(y*z - w*x)*vz,
+            2.0*(x*z - w*y)*vx + 2.0*(y*z + w*x)*vy + (w*w - x*x - y*y + z*z)*vz,
+        ]
+
+    @staticmethod
+    def _vector_angle_deg(left, right):
+        dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(left, right))))
+        return math.degrees(math.acos(dot))
+
+    @staticmethod
+    def _twist_angle_deg(quaternion, axis):
+        x, y, z, w = quaternion
+        if w < 0.0:
+            x, y, z, w = -x, -y, -z, -w
+        projection = x * axis[0] + y * axis[1] + z * axis[2]
+        return math.degrees(2.0 * math.atan2(projection, w))
+
+    @staticmethod
+    def _band_level(value, bands):
+        for threshold, level in bands:
+            if value <= threshold:
+                return level
+        return 0
+
+    def _estimate_checkpoint_score(self, checkpoint):
+        """Mirror the local judge's position, camera-centering and roll checks."""
+        with self._state_lock:
+            position = self._current_position
+            quaternion = self._current_orientation
+        if position is None or quaternion is None:
+            return None
+        quaternion = self._normalize_quaternion(quaternion)
+
+        position_error = math.sqrt(sum(
+            (position[axis] - checkpoint['position'][axis]) ** 2 for axis in range(3)))
+        measurements = [('position', position_error, checkpoint['distance_bands'])]
+        if checkpoint['marker_position'] is not None and self._sim_mode != 'beginners':
+            view_axis = self._unit_vector([
+                checkpoint['marker_position'][axis] - position[axis] for axis in range(3)])
+            camera_forward = self._unit_vector(self._rotate_vector([1.0, 0.0, 0.0], quaternion))
+            centering = self._vector_angle_deg(camera_forward, view_axis)
+            measurements.append(('centering', centering, checkpoint['centering_bands']))
+            if checkpoint['roll_bands']:
+                actual_roll = self._twist_angle_deg(quaternion, view_axis)
+                target_roll = self._twist_angle_deg(checkpoint['quaternion'], view_axis)
+                roll_error = abs((actual_roll - target_roll + 180.0) % 360.0 - 180.0)
+                measurements.append(('roll', roll_error, checkpoint['roll_bands']))
+
+        measured = [(name, value, bands, self._band_level(value, bands))
+                    for name, value, bands in measurements if bands]
+        if not measured:
+            return None
+        levels = [item[3] for item in measured]
+        best_level = min(item[2][0][1] for item in measured)
+        return {
+            'level': 0 if any(level == 0 for level in levels) else min(levels),
+            'best_level': best_level,
+            'criteria': {name: {'error': value, 'level': level, 'bands': bands}
+                         for name, value, bands, level in measured},
+        }
+
+    def _leg_time(self, left_position, left_orientation, checkpoint):
+        distance = math.sqrt(sum(
+            (left_position[axis] - checkpoint['position'][axis]) ** 2 for axis in range(3)))
+        dot = abs(sum(left_orientation[index] * checkpoint['quaternion'][index]
+                      for index in range(4)))
+        angle = 2.0 * math.acos(min(1.0, dot))
+        return max(distance / self.ROUTE_LINEAR_SPEED,
+                   angle / self.ROUTE_ANGULAR_SPEED) + self.ROUTE_SETTLE_TIME
+
+    def _estimate_route_time(self, checkpoints):
+        with self._state_lock:
+            position = self._current_position
+            orientation = self._current_orientation
+        if position is None:
+            return float('inf')
+        orientation = orientation or [0.0, 0.0, 0.0, 1.0]
+        total = 0.0
+        for checkpoint in checkpoints:
+            total += self._leg_time(position, orientation, checkpoint)
+            position = checkpoint['position']
+            orientation = checkpoint['quaternion']
+        return total
+
+    def _move_timeout_for_route(self, route):
+        if not route:
+            return 0.0
+        estimated = self._estimate_route_time(route)
+        event_reserve = len(route) * self.CHECKPOINT_EVENT_RESERVE
+        move_budget = self._remaining_time() - self.FINISH_RESERVE - event_reserve
+        if move_budget <= 0.0:
+            return 0.0
+        with self._state_lock:
+            position = self._current_position
+            orientation = self._current_orientation
+        if position is None or not math.isfinite(estimated) or estimated <= 0.0:
+            return min(self.MOVE_TIMEOUT, move_budget)
+        orientation = orientation or [0.0, 0.0, 0.0, 1.0]
+        first_leg = self._leg_time(position, orientation, route[0])
+        allocation = move_budget * first_leg / estimated * self.MOVE_TIMEOUT_SCALE
+        allocation = min(move_budget, max(self.MIN_MOVE_TIMEOUT, allocation))
+        return min(self.MOVE_TIMEOUT, allocation)
+
+    def _score_retry_is_affordable(self, checkpoint, remaining_route):
+        estimate = self._estimate_checkpoint_score(checkpoint)
+        if estimate is None or estimate['level'] >= estimate['best_level']:
+            return False, estimate
+
+        # Avoid repeating a clearly bad approach. Retry only near the outer scoring
+        # margins, where tracking correction can plausibly improve the result.
+        for criterion in estimate['criteria'].values():
+            bands = criterion['bands']
+            if bands and criterion['error'] > bands[-1][0] * 1.25:
+                return False, estimate
+
+        route_time = self._estimate_route_time(remaining_route)
+        with self._state_lock:
+            position = self._current_position
+            orientation = self._current_orientation
+        if position is None:
+            return False, estimate
+        orientation = orientation or [0.0, 0.0, 0.0, 1.0]
+        retry_time = min(15.0, max(self.MIN_MOVE_TIMEOUT,
+                                   self._leg_time(position, orientation, checkpoint)))
+        reserved = (self.FINISH_RESERVE + self.SCORE_RETRY_SLACK +
+                    (len(remaining_route) + 1) * self.CHECKPOINT_EVENT_RESERVE +
+                    route_time * 1.15 + retry_time * self.MOVE_TIMEOUT_SCALE)
+        return self._remaining_time() > reserved, estimate
 
     def _wait_until_stable(self):
         """Give residual motion a short chance to settle before scoring a pass."""
@@ -336,14 +523,16 @@ class UserTemplate:
                       [item['checkpoint_id'] for item in route])
         return route
 
-    def _move_to_checkpoint(self, checkpoint):
+    def _move_to_checkpoint(self, checkpoint, timeout=None):
         checkpoint_id = checkpoint['checkpoint_id']
         timeout = min(self.MOVE_TIMEOUT,
+                      timeout if timeout is not None else self.MOVE_TIMEOUT,
                       self._remaining_time() - self.FINISH_RESERVE)
         if timeout <= 0.0:
             return False
         if not self._wait_for_server('/ctl/command', self._command_client.wait_for_server,
-                                     reserve=self.FINISH_RESERVE):
+                                     reserve=self.FINISH_RESERVE,
+                                     max_wait=self.CHECKPOINT_EVENT_RESERVE):
             return False
 
         target = PoseStamped()
@@ -369,7 +558,7 @@ class UserTemplate:
         rospy.loginfo('Moving robot to checkpoint %d while aiming camera at marker',
                       checkpoint_id)
         self._command_client.send_goal(goal)
-        timeout = min(self.MOVE_TIMEOUT,
+        timeout = min(self.MOVE_TIMEOUT, timeout,
                       self._remaining_time() - self.FINISH_RESERVE)
         with self._state_lock:
             stop_requested = self._stop_requested
@@ -378,7 +567,7 @@ class UserTemplate:
                     rospy.Duration(timeout)):
                 rospy.logerr('Movement to checkpoint %d timed out or was stopped', checkpoint_id)
                 self._command_client.cancel_goal()
-                cancel_timeout = min(2.0, self._remaining_time())
+                cancel_timeout = min(2.0, self._remaining_time() - self.FINISH_RESERVE)
                 cancelled = (cancel_timeout > 0.0 and self._command_client.wait_for_result(
                     rospy.Duration(cancel_timeout)))
                 with self._state_lock:
@@ -399,23 +588,33 @@ class UserTemplate:
 
     def _notify_checkpoint_passed(self, checkpoint_id):
         if not self._wait_for_server('/event/checkpoint_passed', self._checkpoint_client.wait_for_server,
-                                     reserve=self.FINISH_RESERVE):
+                                     reserve=self.FINISH_RESERVE,
+                                     max_wait=self.CHECKPOINT_EVENT_RESERVE):
             return False
         goal = CheckpointPassedGoal(checkpoint_id=checkpoint_id)
+        with self._state_lock:
+            self._checkpoint_safe = False
         self._checkpoint_client.send_goal(goal)
-        timeout = min(self.CHECKPOINT_TIMEOUT,
+        timeout = min(self.CHECKPOINT_TIMEOUT, self.CHECKPOINT_EVENT_RESERVE,
                       self._remaining_time() - self.FINISH_RESERVE)
         if timeout <= 0.0 or not self._checkpoint_client.wait_for_result(rospy.Duration(timeout)):
             rospy.logerr('Checkpoint evaluation timed out for checkpoint %d', checkpoint_id)
             self._checkpoint_client.cancel_goal()
+            cancel_timeout = min(2.0, self._remaining_time() - self.FINISH_RESERVE)
+            cancelled = (cancel_timeout > 0.0 and self._checkpoint_client.wait_for_result(
+                rospy.Duration(cancel_timeout)))
+            with self._state_lock:
+                self._checkpoint_safe = cancelled
             return False
+        with self._state_lock:
+            self._checkpoint_safe = True
         result = self._checkpoint_client.get_result()
         if result is None:
             rospy.logerr('Checkpoint %d returned no result', checkpoint_id)
             return False
         # A low score is still a completed checkpoint event. Keep going so one
         # imperfect pass does not prevent scoring the remaining checkpoints.
-        rospy.loginfo('Checkpoint %d scored=%s message=%s',
+        rospy.loginfo('Checkpoint %d event accepted=%s message=%s',
                       checkpoint_id, result.success, result.message)
         return True
 
@@ -436,9 +635,21 @@ class UserTemplate:
             raise RuntimeError('mission start was rejected')
 
         checkpoints = self._get_checkpoint_targets()
+        rospy.loginfo('Route estimate=%.1f s model=%.3f m/s %.3f rad/s settle=%.1f s; '
+                      'move scale=%.2f timeout=[%.1f, %.1f] s; retries move=%d score=%d slack=%.1f s; '
+                      'event reserve=%.1f s finish reserve=%.1f s; settle thresholds=%.3f m/s %.3f rad/s '
+                      'hold=%.2f s wait=%.2f s',
+                      self._estimate_route_time(checkpoints), self.ROUTE_LINEAR_SPEED,
+                      self.ROUTE_ANGULAR_SPEED, self.ROUTE_SETTLE_TIME,
+                      self.MOVE_TIMEOUT_SCALE, self.MIN_MOVE_TIMEOUT, self.MOVE_TIMEOUT,
+                      self.MAX_MOVE_RETRIES, self.MAX_SCORE_CORRECTIONS, self.SCORE_RETRY_SLACK,
+                      self.CHECKPOINT_EVENT_RESERVE, self.FINISH_RESERVE,
+                      self.STABLE_LINEAR_SPEED, self.STABLE_ANGULAR_SPEED,
+                      self.STABLE_HOLD_TIME, self.STABLE_WAIT_TIMEOUT)
         attempted = []
         failed = []
-        for checkpoint in checkpoints:
+        for index, checkpoint in enumerate(checkpoints):
+            route_remaining = checkpoints[index:]
             if self._remaining_time() <= self.FINISH_RESERVE:
                 rospy.logerr('Mission time is nearly exhausted; remaining checkpoints cannot be reached')
                 failed.extend(item['checkpoint_id'] for item in checkpoints
@@ -449,16 +660,38 @@ class UserTemplate:
                 return False
             checkpoint_id = checkpoint['checkpoint_id']
             attempted.append(checkpoint_id)
-            movement_ok = self._move_to_checkpoint(checkpoint)
+            move_timeout = self._move_timeout_for_route(route_remaining)
+            if move_timeout <= 0.0:
+                rospy.logerr('No movement budget remains for checkpoint %d', checkpoint_id)
+                failed.append(checkpoint_id)
+                failed.extend(item['checkpoint_id'] for item in checkpoints[index + 1:])
+                break
+            leg_started_at = time.monotonic()
+            movement_ok = self._move_to_checkpoint(checkpoint, move_timeout)
+            rospy.loginfo('Leg to %d took %.1f s (ok=%s timeout=%.1f)',
+                          checkpoint_id, time.monotonic() - leg_started_at,
+                          movement_ok, move_timeout)
             if not movement_ok:
                 rospy.logwarn('First movement attempt failed for checkpoint %d', checkpoint_id)
-                # A single retry can recover from a transient controller failure without
-                # letting one bad leg prevent attempts at every later checkpoint.
-                if self._remaining_time() > self.FINISH_RESERVE + 10.0:
+                next_route = checkpoints[index + 1:]
+                next_route_time = self._estimate_route_time(next_route)
+                retry_reserve = (self.FINISH_RESERVE + self.SCORE_RETRY_SLACK +
+                                 len(route_remaining) * self.CHECKPOINT_EVENT_RESERVE +
+                                 next_route_time * 1.15)
+                with self._state_lock:
+                    command_safe = self._command_safe
+                if (self.MAX_MOVE_RETRIES > 0 and command_safe and
+                        self._remaining_time() > retry_reserve + self.MIN_MOVE_TIMEOUT):
                     with self._state_lock:
-                        command_safe = self._command_safe
-                    if command_safe:
-                        movement_ok = self._move_to_checkpoint(checkpoint)
+                        current_position = self._current_position
+                        current_orientation = self._current_orientation
+                    retry_estimate = self._leg_time(
+                        current_position, current_orientation or [0.0, 0.0, 0.0, 1.0], checkpoint)
+                    retry_budget = self._remaining_time() - retry_reserve
+                    retry_timeout = min(self.MOVE_TIMEOUT, retry_budget,
+                                        max(self.MIN_MOVE_TIMEOUT,
+                                            retry_estimate * self.MOVE_TIMEOUT_SCALE))
+                    movement_ok = self._move_to_checkpoint(checkpoint, retry_timeout)
                 if not movement_ok:
                     rospy.logerr('Could not reach checkpoint %d; continuing route',
                                  checkpoint_id)
@@ -471,12 +704,55 @@ class UserTemplate:
                                       item['checkpoint_id'] not in failed)
                         break
                     continue
-            # Avoid scoring while small residual translation or rotation remains.
+
+            # Score locally using the same three criteria as the judge before sending
+            # the one-shot checkpoint event. The event result itself only means accepted.
             self._wait_until_stable()
+            score_retry_used = 0
+            affordable, estimate = self._score_retry_is_affordable(
+                checkpoint, checkpoints[index + 1:])
+            if estimate is not None:
+                rospy.loginfo('Checkpoint %d estimated level=%d/%d criteria=%s',
+                              checkpoint_id, estimate['level'], estimate['best_level'],
+                              estimate['criteria'])
+            if score_retry_used < self.MAX_SCORE_CORRECTIONS and affordable:
+                with self._state_lock:
+                    current_position = self._current_position
+                    current_orientation = self._current_orientation
+                retry_estimate = self._leg_time(
+                    current_position, current_orientation or [0.0, 0.0, 0.0, 1.0], checkpoint)
+                retry_timeout = min(self.MOVE_TIMEOUT, max(self.MIN_MOVE_TIMEOUT,
+                    min(15.0, retry_estimate) * self.MOVE_TIMEOUT_SCALE))
+                if retry_timeout > 0.0:
+                    rospy.loginfo('Score correction for checkpoint %d: repeating combined pose move',
+                                  checkpoint_id)
+                    if self._move_to_checkpoint(checkpoint, retry_timeout):
+                        score_retry_used += 1
+                        self._wait_until_stable()
+                        estimate = self._estimate_checkpoint_score(checkpoint)
+                        if estimate is not None:
+                            rospy.loginfo('Checkpoint %d after correction estimated level=%d/%d criteria=%s',
+                                          checkpoint_id, estimate['level'], estimate['best_level'],
+                                          estimate['criteria'])
+                    else:
+                        rospy.logwarn('Score correction move failed for checkpoint %d', checkpoint_id)
+                        with self._state_lock:
+                            command_safe = self._command_safe
+                        if not command_safe:
+                            failed.append(checkpoint_id)
+                            failed.extend(item['checkpoint_id'] for item in checkpoints[index + 1:])
+                            break
+                        self._wait_until_stable()
+                        estimate = self._estimate_checkpoint_score(checkpoint)
             # The simulator evaluates position, camera centering, and attitude here.
             if not self._notify_checkpoint_passed(checkpoint_id):
                 rospy.logerr('Could not submit checkpoint %d result; continuing route', checkpoint_id)
                 failed.append(checkpoint_id)
+                with self._state_lock:
+                    checkpoint_safe = self._checkpoint_safe
+                if not checkpoint_safe:
+                    failed.extend(item['checkpoint_id'] for item in checkpoints[index + 1:])
+                    break
 
         rospy.loginfo('Checkpoint attempts complete: attempted=%d failed=%s',
                       len(attempted), failed)
