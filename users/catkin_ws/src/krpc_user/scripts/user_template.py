@@ -29,6 +29,10 @@ class UserTemplate:
     ROUTE_LINEAR_SPEED = 0.05
     ROUTE_ANGULAR_SPEED = 0.2
     ROUTE_SETTLE_TIME = 2.0
+    STABLE_LINEAR_SPEED = 0.01
+    STABLE_ANGULAR_SPEED = 0.025
+    STABLE_HOLD_TIME = 0.2
+    STABLE_WAIT_TIMEOUT = 0.75
     READY_NAVIGATION_STATES = (
         NavigationStatus.NAV_FUSION,
         NavigationStatus.NAV_SLAM,
@@ -49,10 +53,13 @@ class UserTemplate:
         self._state_lock = threading.Lock()
         self._started = False
         self._action_active = False
+        self._command_safe = True
         self._stop_requested = False
         self._mission_started_at = None
         self._current_position = None
         self._current_orientation = None
+        self._linear_speed = None
+        self._angular_speed = None
         self._navigation_status = NavigationStatus.NAV_OFF
         self._navigation_subscriber = rospy.Subscriber(
             '/sensor_fusion/navigation', Navigation, self._callback_navigation)
@@ -166,7 +173,18 @@ class UserTemplate:
         goalpoint_id = payload.get('goalpoint_id')
         if goalpoint_id is not None:
             goalpoint_id = int(goalpoint_id)
-        return self._plan_short_route(targets, goalpoint_id)
+        route = self._plan_short_route(targets, goalpoint_id)
+        expected_ids = sorted(ids)
+        route_ids = [item['checkpoint_id'] for item in route]
+        if sorted(route_ids) != expected_ids or len(route_ids) != len(set(route_ids)):
+            rospy.logerr('Route planner returned an incomplete route; falling back to checkpoint ID order')
+            route = sorted(targets, key=lambda target: target['checkpoint_id'])
+            if goalpoint_id is not None:
+                route = [item for item in route if item['checkpoint_id'] != goalpoint_id] + [
+                    item for item in route if item['checkpoint_id'] == goalpoint_id]
+        rospy.loginfo('Checkpoint route contains all %d points: %s', len(route),
+                      [item['checkpoint_id'] for item in route])
+        return route
 
     def _callback_navigation(self, message):
         position = message.pose.pose.position
@@ -178,7 +196,37 @@ class UserTemplate:
             orientation = message.pose.pose.orientation
             self._current_orientation = (
                 orientation.x, orientation.y, orientation.z, orientation.w)
+            linear = message.twist.linear
+            angular = message.twist.angular
+            self._linear_speed = math.sqrt(linear.x ** 2 + linear.y ** 2 + linear.z ** 2)
+            self._angular_speed = math.sqrt(angular.x ** 2 + angular.y ** 2 + angular.z ** 2)
             self._navigation_status = message.status.status
+
+    def _wait_until_stable(self):
+        """Give residual motion a short chance to settle before scoring a pass."""
+        deadline = time.monotonic() + min(
+            self.STABLE_WAIT_TIMEOUT,
+            self._remaining_time() - self.FINISH_RESERVE)
+        stable_since = None
+        while not rospy.is_shutdown() and time.monotonic() < deadline:
+            with self._state_lock:
+                linear_speed = self._linear_speed
+                angular_speed = self._angular_speed
+            stable = (linear_speed is not None and angular_speed is not None and
+                      linear_speed <= self.STABLE_LINEAR_SPEED and
+                      angular_speed <= self.STABLE_ANGULAR_SPEED)
+            now = time.monotonic()
+            if stable:
+                if stable_since is None:
+                    stable_since = now
+                elif now - stable_since >= self.STABLE_HOLD_TIME:
+                    return True
+            else:
+                stable_since = None
+            time.sleep(0.05)
+
+        rospy.logwarn('Robot did not fully settle before checkpoint evaluation; evaluating current pose')
+        return False
 
     def _wait_for_navigation(self):
         """Wait for a usable pose before starting the scored mission clock."""
@@ -313,6 +361,7 @@ class UserTemplate:
                 target.pose.orientation.z *= -1.0
                 target.pose.orientation.w *= -1.0
             self._action_active = True
+            self._command_safe = False
 
         goal = CtlCommandGoal()
         goal.target = target
@@ -329,7 +378,16 @@ class UserTemplate:
                     rospy.Duration(timeout)):
                 rospy.logerr('Movement to checkpoint %d timed out or was stopped', checkpoint_id)
                 self._command_client.cancel_goal()
+                cancel_timeout = min(2.0, self._remaining_time())
+                cancelled = (cancel_timeout > 0.0 and self._command_client.wait_for_result(
+                    rospy.Duration(cancel_timeout)))
+                with self._state_lock:
+                    self._command_safe = cancelled
+                if not cancelled:
+                    rospy.logerr('Movement cancellation is still pending; stopping route attempts')
                 return False
+            with self._state_lock:
+                self._command_safe = True
             result = self._command_client.get_result()
             success = result is not None and result.type == CtlCommandResult.TERMINATE_SUCCESS
             if not success:
@@ -378,17 +436,50 @@ class UserTemplate:
             raise RuntimeError('mission start was rejected')
 
         checkpoints = self._get_checkpoint_targets()
+        attempted = []
+        failed = []
         for checkpoint in checkpoints:
             if self._remaining_time() <= self.FINISH_RESERVE:
-                raise RuntimeError('mission deadline reached before all checkpoints were processed')
+                rospy.logerr('Mission time is nearly exhausted; remaining checkpoints cannot be reached')
+                failed.extend(item['checkpoint_id'] for item in checkpoints
+                              if item['checkpoint_id'] not in attempted and
+                              item['checkpoint_id'] not in failed)
+                break
             if rospy.is_shutdown():
                 return False
             checkpoint_id = checkpoint['checkpoint_id']
-            if not self._move_to_checkpoint(checkpoint):
-                raise RuntimeError('could not move to checkpoint %d' % checkpoint_id)
+            attempted.append(checkpoint_id)
+            movement_ok = self._move_to_checkpoint(checkpoint)
+            if not movement_ok:
+                rospy.logwarn('First movement attempt failed for checkpoint %d', checkpoint_id)
+                # A single retry can recover from a transient controller failure without
+                # letting one bad leg prevent attempts at every later checkpoint.
+                if self._remaining_time() > self.FINISH_RESERVE + 10.0:
+                    with self._state_lock:
+                        command_safe = self._command_safe
+                    if command_safe:
+                        movement_ok = self._move_to_checkpoint(checkpoint)
+                if not movement_ok:
+                    rospy.logerr('Could not reach checkpoint %d; continuing route',
+                                 checkpoint_id)
+                    failed.append(checkpoint_id)
+                    with self._state_lock:
+                        command_safe = self._command_safe
+                    if not command_safe:
+                        failed.extend(item['checkpoint_id'] for item in checkpoints
+                                      if item['checkpoint_id'] not in attempted and
+                                      item['checkpoint_id'] not in failed)
+                        break
+                    continue
+            # Avoid scoring while small residual translation or rotation remains.
+            self._wait_until_stable()
             # The simulator evaluates position, camera centering, and attitude here.
             if not self._notify_checkpoint_passed(checkpoint_id):
-                raise RuntimeError('checkpoint %d event could not be completed' % checkpoint_id)
+                rospy.logerr('Could not submit checkpoint %d result; continuing route', checkpoint_id)
+                failed.append(checkpoint_id)
+
+        rospy.loginfo('Checkpoint attempts complete: attempted=%d failed=%s',
+                      len(attempted), failed)
 
         if rospy.is_shutdown():
             return False

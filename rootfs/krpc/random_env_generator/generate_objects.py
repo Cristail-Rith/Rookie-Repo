@@ -11,7 +11,7 @@ import random
 import copy
 import transformations
 import math
-from argparse import ArgumentParser
+from argparse import ArgumentParser, ArgumentTypeError
 from typing import List, Tuple
 
 # Const Values
@@ -55,6 +55,14 @@ DIFFICULTY_PRESETS = {
     'hard': 10,
     'veryhard': 12,
 }
+
+def normalize_difficulty(value: str) -> str:
+    """Accept common spellings such as ``very-hard`` and return the preset key."""
+    normalized = value.strip().lower().replace('-', '').replace('_', '')
+    if normalized not in DIFFICULTY_PRESETS:
+        choices = ', '.join(DIFFICULTY_PRESETS.keys())
+        raise ArgumentTypeError('choose one of: {}'.format(choices))
+    return normalized
 
 def get_current_abspath() -> str:
     current_abspath = os.path.dirname(os.path.abspath(__file__))
@@ -488,9 +496,8 @@ def parse_args():
     argparser.add_argument('-c', '--count', type=int,
                            default=1,
                            help='Count of game objects variation')
-    argparser.add_argument('-l', '--levels', type=str,
+    argparser.add_argument('-l', '--levels', type=normalize_difficulty,
                            default='normal',
-                           choices=list(DIFFICULTY_PRESETS.keys()),
                            help='Difficulty level (controls checkpoint count and thresholds)')
     argparser.add_argument('-o', '--output_dir', type=str,
                            default=None,
