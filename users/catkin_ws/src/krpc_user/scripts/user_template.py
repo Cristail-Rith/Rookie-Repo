@@ -52,13 +52,13 @@ class UserTemplate:
     WRENCH_HOVER_INT_DIST = 0.12
     WRENCH_HOVER_INT_VEL = 0.065
     WRENCH_HOVER_INT_LIMIT = 0.020
-    WRENCH_SOFT_POS_TOL = 0.072
-    WRENCH_SOFT_PROJ_TOL = 0.082
-    WRENCH_SOFT_ANG_TOL_DEG = 7.2
-    WRENCH_SOFT_CRIT_TOL_DEG = 6.8
-    WRENCH_SOFT_VEL_TOL = 0.065
-    WRENCH_SOFT_OMEGA_TOL = 0.082
-    WRENCH_SOFT_HOLD_TIME = 0.21
+    WRENCH_SOFT_POS_TOL = 0.065
+    WRENCH_SOFT_PROJ_TOL = 0.074
+    WRENCH_SOFT_ANG_TOL_DEG = 6.5
+    WRENCH_SOFT_CRIT_TOL_DEG = 6.2
+    WRENCH_SOFT_VEL_TOL = 0.060
+    WRENCH_SOFT_OMEGA_TOL = 0.080
+    WRENCH_SOFT_HOLD_TIME = 0.22
 
     # 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
     FAN_WP = (
@@ -95,7 +95,8 @@ class UserTemplate:
     MAX_SCORE_CORRECTIONS = 1
     SCORE_RETRY_SLACK = 3.0
     SCORE_RETRY_MARGIN_FACTOR = 1.25
-    POSITION_LOCK_MARGIN_RATIO = 0.85
+    POSITION_LOCK_MARGIN_RATIO = 0.55
+    TOP_BAND_SAFE_MARGIN_RATIO = 0.75
     NAVIGATION_STARTUP_TIMEOUT = 30.0
     EXACT_ROUTE_LIMIT = 14
     TRANS_SKIP_THRESHOLD = 0.03
@@ -577,6 +578,18 @@ class UserTemplate:
         allocation = max(self.MIN_MOVE_TIMEOUT, leg_est * self.MOVE_TIMEOUT_SCALE)
         return min(self.MOVE_TIMEOUT, max_affordable, allocation)
 
+    @staticmethod
+    def _pose_safely_inside_top_band(estimate, margin_ratio=None):
+        if estimate is None or estimate['level'] < estimate['best_level']:
+            return False
+        if margin_ratio is None:
+            return True
+        for criterion in estimate['criteria'].values():
+            bands = criterion['bands']
+            if bands and criterion['error'] > bands[0][0] * margin_ratio:
+                return False
+        return True
+
     def _build_score_correction_target(self, checkpoint, estimate):
         """Choose a marker-aware target pose for a small score-improvement move."""
         with self._state_lock:
@@ -593,14 +606,15 @@ class UserTemplate:
         target_ori = (
             self._marker_aimed_quaternion(
                 target_pos, checkpoint['marker_position'], checkpoint['quaternion'])
-            if self._sim_mode != 'beginners' else list(checkpoint['quaternion'])
+            if checkpoint['marker_position'] is not None and self._sim_mode != 'beginners'
+            else list(checkpoint['quaternion'])
         )
         return target_pos, target_ori
 
-    def _score_retry_is_affordable(self, checkpoint, remaining_route, estimate=None):
+    def _score_retry_is_affordable(self, checkpoint, remaining_route, estimate=None, is_goal=False):
         if estimate is None:
             estimate = self._estimate_checkpoint_score(checkpoint)
-        if estimate is None or estimate['level'] >= estimate['best_level']:
+        if estimate is None or self._pose_safely_inside_top_band(estimate, self.TOP_BAND_SAFE_MARGIN_RATIO):
             return False, estimate, None, None
 
         # Avoid repeating a clearly bad approach. Retry only near the outer scoring
@@ -622,7 +636,8 @@ class UserTemplate:
             self.MIN_MOVE_TIMEOUT,
             self._pose_leg_time(position, orientation, corr_pos, corr_ori),
         )
-        reserved = (self.FINISH_RESERVE + self.SCORE_RETRY_SLACK +
+        reserve_base = 3.0 if is_goal else self.FINISH_RESERVE
+        reserved = (reserve_base + self.SCORE_RETRY_SLACK +
                     (len(remaining_route) + 1) * self.CHECKPOINT_EVENT_RESERVE +
                     route_time * 1.15 + retry_time * self.MOVE_TIMEOUT_SCALE)
         return self._remaining_time() > reserved, estimate, corr_pos, corr_ori
@@ -942,9 +957,9 @@ class UserTemplate:
             dist_bands = score_checkpoint.get('distance_bands') or []
             if dist_bands:
                 pos_tol = min(pos_tol, dist_bands[0][0] * 0.56)
-                soft_pos_limit = min(soft_pos_limit, dist_bands[0][0] * 0.72)
+                soft_pos_limit = min(soft_pos_limit, dist_bands[0][0] * 0.65)
                 proj_pos_limit = min(proj_pos_limit, dist_bands[0][0] * 0.66)
-                soft_proj_limit = min(soft_proj_limit, dist_bands[0][0] * 0.82)
+                soft_proj_limit = min(soft_proj_limit, dist_bands[0][0] * 0.74)
             if self._sim_mode != 'beginners':
                 marker_pos = score_checkpoint.get('marker_position')
                 if score_checkpoint.get('quaternion') is not None:
@@ -953,17 +968,17 @@ class UserTemplate:
                 roll_bands = score_checkpoint.get('roll_bands') or []
                 if cent_bands:
                     att_tol_deg = min(self.WRENCH_ATT_TOL_DEG, cent_bands[0][0] * 0.56)
-                    soft_att_tol_deg = min(soft_att_tol_deg, cent_bands[0][0] * 0.72)
+                    soft_att_tol_deg = min(soft_att_tol_deg, cent_bands[0][0] * 0.65)
                     cent_limit = cent_bands[0][0] * 0.54
-                    soft_cent_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, cent_bands[0][0] * 0.68)
+                    soft_cent_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, cent_bands[0][0] * 0.62)
                 if roll_bands:
                     att_tol_deg = min(
                         att_tol_deg if cent_bands else self.WRENCH_ATT_TOL_DEG,
                         roll_bands[0][0] * 0.56,
                     )
-                    soft_att_tol_deg = min(soft_att_tol_deg, roll_bands[0][0] * 0.72)
+                    soft_att_tol_deg = min(soft_att_tol_deg, roll_bands[0][0] * 0.65)
                     roll_limit = roll_bands[0][0] * 0.54
-                    soft_roll_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, roll_bands[0][0] * 0.68)
+                    soft_roll_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, roll_bands[0][0] * 0.62)
 
         rospy.loginfo(
             'Moving robot to checkpoint %d via simultaneous linear /ctl/wrench (timeout=%.1f s)',
@@ -1438,9 +1453,8 @@ class UserTemplate:
 
                 self._wait_until_stable()
                 estimate = self._estimate_checkpoint_score(checkpoint)
-                already_top_band = (
-                    estimate is not None and estimate['level'] >= estimate['best_level']
-                )
+                already_top_band = self._pose_safely_inside_top_band(
+                    estimate, self.TOP_BAND_SAFE_MARGIN_RATIO)
                 if not already_top_band:
                     next_route_time = self._estimate_route_time(remaining_after)
                     retry_reserve = (
@@ -1496,7 +1510,7 @@ class UserTemplate:
                     rospy.logwarn('Checkpoint %d move ended incomplete, but pose is already in scoring band level=%d/%d',
                                   checkpoint_id, estimate['level'], estimate['best_level'])
             else:
-                if not self._wrench_runtime or not self._is_settled():
+                if not self._wrench_runtime:
                     self._wait_until_stable()
                 estimate = self._estimate_checkpoint_score(checkpoint)
 
@@ -1507,7 +1521,7 @@ class UserTemplate:
 
             score_retry_used = 0
             affordable, estimate, corr_pos, corr_ori = self._score_retry_is_affordable(
-                checkpoint, remaining_after, estimate)
+                checkpoint, remaining_after, estimate, is_goal=is_goal_last)
             if score_retry_used < self.MAX_SCORE_CORRECTIONS and affordable:
                 correction_timeout = self._move_timeout_for_pose(
                     corr_pos, corr_ori, is_goal=is_goal_last)
@@ -1521,7 +1535,7 @@ class UserTemplate:
                             score_checkpoint=checkpoint,
                             is_goal=is_goal_last):
                         score_retry_used += 1
-                        if not self._wrench_runtime or not self._is_settled():
+                        if not self._wrench_runtime:
                             self._wait_until_stable()
                         estimate = self._estimate_checkpoint_score(checkpoint)
                         if estimate is not None:

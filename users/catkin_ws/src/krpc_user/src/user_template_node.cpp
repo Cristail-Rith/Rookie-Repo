@@ -77,13 +77,13 @@ const double kWrenchHoverKi = 0.60;
 const double kWrenchHoverIntDist = 0.12;
 const double kWrenchHoverIntVel = 0.065;
 const double kWrenchHoverIntLimit = 0.020;
-const double kWrenchSoftPosTol = 0.072;
-const double kWrenchSoftProjTol = 0.082;
-const double kWrenchSoftAngTolDeg = 7.2;
-const double kWrenchSoftCritTolDeg = 6.8;
-const double kWrenchSoftVelTol = 0.065;
-const double kWrenchSoftOmegaTol = 0.082;
-const double kWrenchSoftHoldTime = 0.21;
+const double kWrenchSoftPosTol = 0.065;
+const double kWrenchSoftProjTol = 0.074;
+const double kWrenchSoftAngTolDeg = 6.5;
+const double kWrenchSoftCritTolDeg = 6.2;
+const double kWrenchSoftVelTol = 0.060;
+const double kWrenchSoftOmegaTol = 0.080;
+const double kWrenchSoftHoldTime = 0.22;
 
 // 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
 const double kFanWp[8][6] = {
@@ -119,7 +119,8 @@ const double kMoveTimeoutScale = 1.45;
 const double kMinMoveTimeout = 13.0;
 const double kScoreRetrySlack = 3.0;
 const double kScoreRetryMarginFactor = 1.25;
-const double kPositionLockMarginRatio = 0.85;
+const double kPositionLockMarginRatio = 0.55;
+const double kTopBandSafeMarginRatio = 0.75;
 const int kMaxMoveRetries = 1;
 const int kMaxScoreCorrections = 1;
 
@@ -162,6 +163,7 @@ struct CheckpointScoreEstimate {
     int best_level;
     bool near_margins;
     bool position_locked;
+    bool safely_inside_top;
     std::string details;
 };
 
@@ -757,6 +759,7 @@ private:
         result.level = std::numeric_limits<int>::max();
         result.best_level = std::numeric_limits<int>::max();
         result.near_margins = true;
+        result.safely_inside_top = true;
         std::ostringstream details;
         for (std::size_t i = 0; i < criteria.size(); ++i) {
             const ScoreCriterion& criterion = criteria[i];
@@ -770,6 +773,10 @@ private:
             if (criterion.error > criterion.bands.back().first * kScoreRetryMarginFactor) {
                 result.near_margins = false;
             }
+            if (!criterion.bands.empty() &&
+                criterion.error > criterion.bands.front().first * kTopBandSafeMarginRatio) {
+                result.safely_inside_top = false;
+            }
             if (i) details << ", ";
             details << criterion.name << "=" << criterion.error << ":" << criterion.level;
         }
@@ -777,10 +784,16 @@ private:
             result.level = 0;
             result.best_level = 0;
             result.near_margins = false;
-        } else if (!distance.bands.empty() &&
-                   distance.level >= result.best_level &&
-                   distance.error <= distance.bands.front().first * kPositionLockMarginRatio) {
-            result.position_locked = true;
+            result.safely_inside_top = false;
+        } else {
+            if (result.level < result.best_level) {
+                result.safely_inside_top = false;
+            }
+            if (!distance.bands.empty() &&
+                distance.level >= result.best_level &&
+                distance.error <= distance.bands.front().first * kPositionLockMarginRatio) {
+                result.position_locked = true;
+            }
         }
         result.details = details.str();
         return result;
@@ -815,8 +828,9 @@ private:
                               const std::vector<CheckpointTarget>& remaining_route,
                               const CheckpointScoreEstimate& estimate,
                               geometry_msgs::Point& corr_pos,
-                              geometry_msgs::Quaternion& corr_ori) {
-        if (!estimate.valid || estimate.level >= estimate.best_level || !estimate.near_margins) {
+                              geometry_msgs::Quaternion& corr_ori,
+                              bool is_goal = false) {
+        if (!estimate.valid || estimate.safely_inside_top || !estimate.near_margins) {
             return false;
         }
         geometry_msgs::Point position;
@@ -830,7 +844,8 @@ private:
         buildScoreCorrectionTarget(checkpoint, estimate, corr_pos, corr_ori);
         const double retry_time = std::max(kMinMoveTimeout,
             legTime(position, orientation, corr_pos, corr_ori, wrench_runtime_));
-        const double reserve = kFinishReserve + kScoreRetrySlack +
+        const double reserve_base = is_goal ? 3.0 : kFinishReserve;
+        const double reserve = reserve_base + kScoreRetrySlack +
             (remaining_route.size() + 1) * kCheckpointEventReserve +
             estimateRouteTime(remaining_route) * 1.15 + retry_time * kMoveTimeoutScale;
         return remainingMissionTime() > reserve;
@@ -1346,11 +1361,11 @@ private:
             if (!score_checkpoint->distance_bands.empty()) {
                 pos_tol = std::min(pos_tol, score_checkpoint->distance_bands.front().first * 0.56);
                 soft_pos_limit = std::min(
-                    soft_pos_limit, score_checkpoint->distance_bands.front().first * 0.72);
+                    soft_pos_limit, score_checkpoint->distance_bands.front().first * 0.65);
                 proj_pos_limit = std::min(
                     proj_pos_limit, score_checkpoint->distance_bands.front().first * 0.66);
                 soft_proj_limit = std::min(
-                    soft_proj_limit, score_checkpoint->distance_bands.front().first * 0.82);
+                    soft_proj_limit, score_checkpoint->distance_bands.front().first * 0.74);
             }
             if (sim_mode_ != "beginners") {
                 if (score_checkpoint->has_marker) {
@@ -1362,10 +1377,10 @@ private:
                     att_tol_deg = std::min(
                         kWrenchAttTolDeg, score_checkpoint->centering_bands.front().first * 0.56);
                     soft_att_tol_deg = std::min(
-                        soft_att_tol_deg, score_checkpoint->centering_bands.front().first * 0.72);
+                        soft_att_tol_deg, score_checkpoint->centering_bands.front().first * 0.65);
                     cent_limit = score_checkpoint->centering_bands.front().first * 0.54;
                     soft_cent_limit = std::min(
-                        kWrenchSoftCritTolDeg, score_checkpoint->centering_bands.front().first * 0.68);
+                        kWrenchSoftCritTolDeg, score_checkpoint->centering_bands.front().first * 0.62);
                 }
                 if (!score_checkpoint->roll_bands.empty()) {
                     const double base_att =
@@ -1373,10 +1388,10 @@ private:
                     att_tol_deg = std::min(
                         base_att, score_checkpoint->roll_bands.front().first * 0.56);
                     soft_att_tol_deg = std::min(
-                        soft_att_tol_deg, score_checkpoint->roll_bands.front().first * 0.72);
+                        soft_att_tol_deg, score_checkpoint->roll_bands.front().first * 0.65);
                     roll_limit = score_checkpoint->roll_bands.front().first * 0.54;
                     soft_roll_limit = std::min(
-                        kWrenchSoftCritTolDeg, score_checkpoint->roll_bands.front().first * 0.68);
+                        kWrenchSoftCritTolDeg, score_checkpoint->roll_bands.front().first * 0.62);
                 }
             }
         }
@@ -1935,7 +1950,7 @@ private:
                 }
                 waitUntilStable();
                 estimate = estimateCheckpointScore(target);
-                const bool already_top_band = estimate.valid && estimate.level >= estimate.best_level;
+                const bool already_top_band = estimate.valid && estimate.safely_inside_top;
                 if (!already_top_band) {
                     const double reserve = (is_goal_last ? 3.0 : kFinishReserve) + kScoreRetrySlack +
                         (remaining_after.size() + 1) * kCheckpointEventReserve +
@@ -1997,7 +2012,7 @@ private:
                              target.id, estimate.level, estimate.best_level);
                 }
             } else {
-                if (!wrench_runtime_ || !isSettled()) waitUntilStable();
+                if (!wrench_runtime_) waitUntilStable();
                 estimate = estimateCheckpointScore(target);
             }
 
@@ -2010,7 +2025,7 @@ private:
             geometry_msgs::Point corr_pos;
             geometry_msgs::Quaternion corr_ori;
             if (score_retry_used < kMaxScoreCorrections &&
-                scoreRetryAffordable(target, remaining_after, estimate, corr_pos, corr_ori)) {
+                scoreRetryAffordable(target, remaining_after, estimate, corr_pos, corr_ori, is_goal_last)) {
                 const double correction_timeout = moveTimeoutForPose(
                     corr_pos, corr_ori, is_goal_last);
                 if (correction_timeout > 0.0) {
@@ -2020,7 +2035,7 @@ private:
                                    target.marker_position, target.has_marker,
                                    correction_timeout, &target, is_goal_last)) {
                         ++score_retry_used;
-                        if (!wrench_runtime_ || !isSettled()) waitUntilStable();
+                        if (!wrench_runtime_) waitUntilStable();
                         estimate = estimateCheckpointScore(target);
                         if (estimate.valid) {
                             ROS_INFO("Checkpoint %d after correction estimated level=%d/%d criteria={%s}",
