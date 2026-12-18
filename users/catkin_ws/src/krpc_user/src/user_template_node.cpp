@@ -61,8 +61,8 @@ const double kLinearMaxSpeed = 0.58;
 const double kLinearVelocityGain = 3.60;
 const double kLinearAccelGain = 6.20;
 const double kLinearBrakeAccelGain = 8.50;
-const double kWrenchBrakeSafety = 0.82;
-const double kWrenchNavDelayComp = 0.18;
+const double kWrenchBrakeSafety = 0.80;
+const double kWrenchNavDelayComp = 0.215;
 const double kAngularMaxSpeed = 1.00;
 const double kAngularRateGain = 2.60;
 const double kAngularTorqueGain = 4.80;
@@ -77,7 +77,16 @@ const double kWrenchFastHoldTime = 0.06;
 const double kWrenchRotFarDist = 0.85;
 const double kWrenchRotNearDist = 0.35;
 const double kWrenchRotFarScale = 0.12;
-const double kWrenchVelEmaAlpha = 0.50;
+const double kWrenchVelEmaAlpha = 0.35;
+const double kWrenchForceLpfAccel = 0.40;
+const double kWrenchForceLpfBrake = 0.64;
+const double kWrenchForceSlewAccel = 0.65;
+const double kWrenchForceSlewBrake = 1.50;
+const double kWrenchTorqueSlew = 0.022;
+const double kWrenchStartRampTime = 0.22;
+const double kWrenchTermGainDist = 0.055;
+const double kWrenchTermAccelGain = 1.80;
+const double kWrenchAvailUpAlpha = 0.12;
 const double kWrenchHoverKi = 0.80;
 const double kWrenchHoverIntDist = 0.22;
 const double kWrenchHoverIntVel = 0.085;
@@ -200,6 +209,35 @@ int bandLevel(double value, const std::vector<std::pair<double, int> >& bands) {
         if (value <= band->first) return band->second;
     }
     return 0;
+}
+
+double smoothstep(double edge0, double edge1, double value) {
+    if (edge1 <= edge0) {
+        return (value >= edge1) ? 1.0 : 0.0;
+    }
+    const double t = std::max(0.0, std::min(1.0, (value - edge0) / (edge1 - edge0)));
+    return t * t * (3.0 - 2.0 * t);
+}
+
+std::array<double, 3> slewLimitVec3(const std::array<double, 3>& target,
+                                    const std::array<double, 3>& previous,
+                                    double max_delta) {
+    if (max_delta <= 0.0) {
+        return target;
+    }
+    const double dx = target[0] - previous[0];
+    const double dy = target[1] - previous[1];
+    const double dz = target[2] - previous[2];
+    const double norm = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (norm <= max_delta || norm <= 1e-12) {
+        return target;
+    }
+    const double scale = max_delta / norm;
+    return {{
+        previous[0] + dx * scale,
+        previous[1] + dy * scale,
+        previous[2] + dz * scale
+    }};
 }
 
 std::vector<double> unitVector(const std::vector<double>& v) {
@@ -1414,7 +1452,11 @@ private:
         double soft_stable_since = -1.0;
         std::array<double, 3> int_err{{0.0, 0.0, 0.0}};
         std::array<double, 3> v_ema{{0.0, 0.0, 0.0}};
+        std::array<double, 3> prev_fb{{0.0, 0.0, 0.0}};
+        std::array<double, 3> prev_tb{{0.0, 0.0, 0.0}};
         bool have_v_ema = false;
+        double filt_avail = 0.0;
+        bool have_filt_avail = false;
         double last_sim = start_sim;
         ZeroWrenchGuard guard(this);
 
@@ -1423,6 +1465,7 @@ private:
             const double step_dt =
                 (now > last_sim) ? std::max(0.01, std::min(0.20, now - last_sim)) : kWrenchControlDt;
             last_sim = now;
+            const double elapsed = now - start_sim;
             bool stop_now = false;
             bool have_ctl = false;
             int ctl_status = -1;
@@ -1459,6 +1502,9 @@ private:
             }
             if (!have_nav || !have_vel || nav_age > 1.5 || wall_nav_age > 20.0) {
                 publishZeroWrench();
+                prev_fb = {{0.0, 0.0, 0.0}};
+                prev_tb = {{0.0, 0.0, 0.0}};
+                have_filt_avail = false;
                 ros::WallDuration(kWrenchControlDt).sleep();
                 continue;
             }
@@ -1474,7 +1520,6 @@ private:
             const double dy = target_position.y - pos.y;
             const double dz = target_position.z - pos.z;
             const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            const double speed_lin = std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
             if (!have_v_ema) {
                 v_ema = {{vel.x, vel.y, vel.z}};
                 have_v_ema = true;
@@ -1547,15 +1592,21 @@ private:
                 (dist > 1e-6) ? std::array<double, 3>{{dx / dist, dy / dist, dz / dist}}
                               : std::array<double, 3>{{0.0, 0.0, 0.0}};
             const double v_along =
-                vel.x * dir_world[0] + vel.y * dir_world[1] + vel.z * dir_world[2];
-            double torque_limit = kWrenchFanTorqueLimit;
-            if (dist < 0.32 && v_along > 0.045 && ang_deg < 10.0) {
-                torque_limit = kWrenchFanBrakeTorqueLimit;
-            } else if (dist <= 0.12) {
-                torque_limit = kWrenchFanCloseTorqueLimit;
-            } else if (dist > 0.55 && ang_deg < 140.0) {
-                torque_limit = kWrenchFanFarTorqueLimit;
-            }
+                v_ema[0] * dir_world[0] + v_ema[1] * dir_world[1] + v_ema[2] * dir_world[2];
+            // Smooth C1 torque-limit blending eliminates discrete step jumps mid-flight.
+            const double s_far = smoothstep(0.40, 0.70, dist) * (1.0 - smoothstep(120.0, 150.0, ang_deg));
+            const double s_close = 1.0 - smoothstep(0.06, 0.20, dist);
+            double base_tl = kWrenchFanTorqueLimit +
+                (kWrenchFanCloseTorqueLimit - kWrenchFanTorqueLimit) * s_close;
+            base_tl += (kWrenchFanFarTorqueLimit - base_tl) * s_far;
+            const double s_brake =
+                (1.0 - smoothstep(0.24, 0.40, dist)) *
+                smoothstep(0.09, 0.16, dist) *
+                smoothstep(0.03, 0.08, v_along) *
+                (1.0 - smoothstep(6.0, 16.0, ang_deg));
+            const double torque_limit =
+                base_tl + (kWrenchFanBrakeTorqueLimit - base_tl) * s_brake;
+
             std::array<double, 3> wc{{0.0, 0.0, 0.0}};
             if (sin_half > 1e-7) {
                 const std::array<double, 3> err_axis{{
@@ -1581,8 +1632,15 @@ private:
                 t_scale * (wc[2] - omega.z)
             }};
             std::array<double, 8> fj_t = fanForces({{0.0, 0.0, 0.0}}, t_body);
-            const double max_fj_t = *std::max_element(fj_t.begin(), fj_t.end());
+            double max_fj_t = *std::max_element(fj_t.begin(), fj_t.end());
             if (max_fj_t > torque_limit) {
+                const double ratio_t = torque_limit / max_fj_t;
+                for (int i = 0; i < 3; ++i) t_body[i] *= ratio_t;
+            }
+            t_body = slewLimitVec3(t_body, prev_tb, kWrenchTorqueSlew * step_dt);
+            fj_t = fanForces({{0.0, 0.0, 0.0}}, t_body);
+            max_fj_t = *std::max_element(fj_t.begin(), fj_t.end());
+            if (max_fj_t > torque_limit && max_fj_t > 1e-12) {
                 const double ratio_t = torque_limit / max_fj_t;
                 for (int i = 0; i < 3; ++i) t_body[i] *= ratio_t;
             }
@@ -1594,20 +1652,34 @@ private:
                 const std::array<double, 3> brake_dir_world{{-dir_world[0], -dir_world[1], -dir_world[2]}};
                 const std::array<double, 3> brake_dir_body = rotateVector(brake_dir_world, q_m_conj);
                 const std::array<double, 3> brake_dir_target = rotateVector(brake_dir_world, q_target_conj);
-                const double rot_headroom_scale =
-                    (dist < 0.35 && (ang_deg > 10.0 || speed_ang > 0.06)) ? 1.0 :
-                    ((dist > kWrenchRotFarDist) ? kWrenchRotFarScale :
-                     ((dist < kWrenchRotNearDist) ? 1.0 :
-                      (1.0 - (1.0 - kWrenchRotFarScale) * (dist - kWrenchRotNearDist) /
-                       (kWrenchRotFarDist - kWrenchRotNearDist))));
-                const double avail_force = std::min(
+                const double s_dist = smoothstep(kWrenchRotNearDist, kWrenchRotFarDist, dist);
+                const double nom_scale = 1.0 - (1.0 - kWrenchRotFarScale) * s_dist;
+                const double rot_need = std::max(
+                    smoothstep(6.0, 15.0, ang_deg),
+                    smoothstep(0.04, 0.09, speed_ang));
+                const double near_rot = (1.0 - smoothstep(0.25, 0.42, dist)) * rot_need;
+                const double rot_headroom_scale = nom_scale + (1.0 - nom_scale) * near_rot;
+                const double raw_avail = std::min(
                     availableAxisForce(brake_dir_body, t_body, rot_headroom_scale),
                     availableAxisForce(brake_dir_target, t_body, rot_headroom_scale));
-                const double a_brake = (avail_force * kWrenchBrakeSafety) / kBodyMass;
+                // Filter upward headroom slowly so zero-crossings of t_body do not pulse v_speed mid-brake.
+                if (!have_filt_avail || raw_avail < filt_avail) {
+                    filt_avail = raw_avail;
+                    have_filt_avail = true;
+                } else {
+                    filt_avail = (1.0 - kWrenchAvailUpAlpha) * filt_avail +
+                                 kWrenchAvailUpAlpha * raw_avail;
+                }
+                const double a_brake = (filt_avail * kWrenchBrakeSafety) / kBodyMass;
                 const double d_eff = std::max(0.0, dist - kWrenchNavDelayComp * std::max(0.0, v_along));
                 v_speed = std::min(
                     kLinearMaxSpeed,
                     std::min(std::sqrt(2.0 * a_brake * d_eff), kLinearVelocityGain * d_eff));
+                if (elapsed < kWrenchStartRampTime) {
+                    const double ramp_s = smoothstep(0.0, kWrenchStartRampTime, elapsed);
+                    const double v_along_init = std::max(0.0, v_along);
+                    v_speed = v_along_init + (v_speed - v_along_init) * ramp_s;
+                }
                 v_ref[0] = v_speed * dir_world[0];
                 v_ref[1] = v_speed * dir_world[1];
                 v_ref[2] = v_speed * dir_world[2];
@@ -1622,28 +1694,56 @@ private:
                 int_err[1] *= 0.85;
                 int_err[2] *= 0.85;
             }
-            const double accel_gain =
-                ((dist < 0.40 && v_along > v_speed + 0.006) || speed_lin > kLinearMaxSpeed)
-                    ? kLinearBrakeAccelGain
-                    : kLinearAccelGain;
+            const double near_brake_zone = 1.0 - smoothstep(0.32, 0.50, dist);
+            const double over_v = smoothstep(-0.006, 0.020, v_along - v_speed);
+            const double over_vmax = smoothstep(
+                kLinearMaxSpeed - 0.015, kLinearMaxSpeed + 0.015, speed_ema);
+            const double s_br = std::max(near_brake_zone * over_v, over_vmax);
+            double accel_gain =
+                kLinearAccelGain + (kLinearBrakeAccelGain - kLinearAccelGain) * s_br;
+            // Taper feedback gain near rest so 0.1s nav delay never induces terminal chatter.
+            const double s_term =
+                (1.0 - smoothstep(0.010, kWrenchTermGainDist, dist)) *
+                (1.0 - smoothstep(0.025, 0.065, speed_ema));
+            accel_gain += (kWrenchTermAccelGain - accel_gain) * s_term;
+
             const std::array<double, 3> f_world{{
-                accel_gain * (v_ref[0] - vel.x) * kBodyMass + kWrenchHoverKi * int_err[0],
-                accel_gain * (v_ref[1] - vel.y) * kBodyMass + kWrenchHoverKi * int_err[1],
-                accel_gain * (v_ref[2] - vel.z) * kBodyMass + kWrenchHoverKi * int_err[2]
+                accel_gain * (v_ref[0] - v_ema[0]) * kBodyMass + kWrenchHoverKi * int_err[0],
+                accel_gain * (v_ref[1] - v_ema[1]) * kBodyMass + kWrenchHoverKi * int_err[1],
+                accel_gain * (v_ref[2] - v_ema[2]) * kBodyMass + kWrenchHoverKi * int_err[2]
             }};
-            const std::array<double, 3> f_body =
+            std::array<double, 3> f_body =
                 scaleForceForFanLimit(rotateVector(f_world, q_m_conj), t_body);
 
-            publishWrench(f_body, t_body);
+            const double s_br_lpf =
+                (1.0 - smoothstep(0.45, 0.70, dist)) * smoothstep(-0.005, 0.025, v_along - v_speed);
+            const double a_lpf =
+                kWrenchForceLpfAccel + (kWrenchForceLpfBrake - kWrenchForceLpfAccel) * s_br_lpf;
+            for (int i = 0; i < 3; ++i) {
+                f_body[i] = (1.0 - a_lpf) * prev_fb[i] + a_lpf * f_body[i];
+            }
+            const double slew_rate =
+                kWrenchForceSlewAccel + (kWrenchForceSlewBrake - kWrenchForceSlewAccel) * s_br_lpf;
+            f_body = scaleForceForFanLimit(
+                slewLimitVec3(f_body, prev_fb, slew_rate * step_dt), t_body);
 
             const double proj_dx = (pos.x + v_ema[0] * kWrenchNavDelayComp) - target_position.x;
             const double proj_dy = (pos.y + v_ema[1] * kWrenchNavDelayComp) - target_position.y;
             const double proj_dz = (pos.z + v_ema[2] * kWrenchNavDelayComp) - target_position.z;
             const double dist_proj = std::sqrt(proj_dx * proj_dx + proj_dy * proj_dy + proj_dz * proj_dz);
             const double hold_now = nowSec();
-            if (dist <= pos_tol && dist_proj <= proj_pos_limit &&
-                ang_deg <= att_tol_deg && in_score_band &&
-                speed_ema <= kWrenchVelTol && speed_ang <= kWrenchOmegaTol) {
+            const bool in_main_hold =
+                (dist <= pos_tol && dist_proj <= proj_pos_limit &&
+                 ang_deg <= att_tol_deg && in_score_band &&
+                 speed_ema <= kWrenchVelTol && speed_ang <= kWrenchOmegaTol);
+            const bool in_soft_hold =
+                (hold_now >= soft_deadline && dist <= soft_pos_limit &&
+                 dist_proj <= soft_proj_limit &&
+                 ang_deg <= soft_att_tol_deg && in_soft_score_band &&
+                 speed_ema <= kWrenchSoftVelTol && speed_ang <= kWrenchSoftOmegaTol);
+            double need_hold = kWrenchHoldTime;
+            double hold_u = 0.0;
+            if (in_main_hold) {
                 if (stable_since < 0.0) {
                     stable_since = hold_now;
                 }
@@ -1652,26 +1752,40 @@ private:
                     dist_proj <= proj_pos_limit * 0.70 &&
                     ang_deg <= att_tol_deg * 0.75 &&
                     speed_ema <= 0.048;
-                const double need_hold = fast_centered ? kWrenchFastHoldTime : kWrenchHoldTime;
-                if (hold_now - stable_since >= need_hold) {
-                    return kWrenchSuccess;
-                }
+                need_hold = fast_centered ? kWrenchFastHoldTime : kWrenchHoldTime;
+                hold_u = std::min(1.0, (hold_now - stable_since + step_dt) / std::max(0.06, need_hold));
             } else {
                 stable_since = -1.0;
             }
-            if (hold_now >= soft_deadline && dist <= soft_pos_limit &&
-                dist_proj <= soft_proj_limit &&
-                ang_deg <= soft_att_tol_deg && in_soft_score_band &&
-                speed_ema <= kWrenchSoftVelTol && speed_ang <= kWrenchSoftOmegaTol) {
+            if (in_soft_hold) {
                 if (soft_stable_since < 0.0) {
                     soft_stable_since = hold_now;
-                } else if (hold_now - soft_stable_since >= kWrenchSoftHoldTime) {
-                    ROS_INFO("Checkpoint %d soft-settled inside scoring band (dist=%.3f m v=%.3f m/s)",
-                             checkpoint_id, dist, speed_ema);
-                    return kWrenchSuccess;
                 }
+                hold_u = std::max(
+                    hold_u,
+                    std::min(1.0, (hold_now - soft_stable_since + step_dt) / std::max(0.06, kWrenchSoftHoldTime)));
             } else {
                 soft_stable_since = -1.0;
+            }
+            if (hold_u > 0.0) {
+                const double ease = 1.0 - 0.80 * (hold_u * hold_u * (3.0 - 2.0 * hold_u));
+                for (int i = 0; i < 3; ++i) {
+                    f_body[i] *= ease;
+                    t_body[i] *= ease;
+                }
+            }
+            prev_fb = f_body;
+            prev_tb = t_body;
+            publishWrench(f_body, t_body);
+
+            if (in_main_hold && stable_since >= 0.0 && hold_now - stable_since >= need_hold) {
+                return kWrenchSuccess;
+            }
+            if (in_soft_hold && soft_stable_since >= 0.0 &&
+                hold_now - soft_stable_since >= kWrenchSoftHoldTime) {
+                ROS_INFO("Checkpoint %d soft-settled inside scoring band (dist=%.3f m v=%.3f m/s)",
+                         checkpoint_id, dist, speed_ema);
+                return kWrenchSuccess;
             }
 
             ros::WallDuration(kWrenchControlDt).sleep();
