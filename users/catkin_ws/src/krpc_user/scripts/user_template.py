@@ -26,23 +26,24 @@ class UserTemplate:
     BODY_MASS = 3.216
     BODY_INERTIA = 0.0136
     FAN_MAX_THRUST = 0.06
-    WRENCH_FAN_TOTAL_LIMIT = 0.056
-    WRENCH_FAN_TORQUE_LIMIT = 0.028
-    WRENCH_FAN_CLOSE_TORQUE_LIMIT = 0.032
+    WRENCH_FAN_TOTAL_LIMIT = 0.058
+    WRENCH_FAN_FAR_TORQUE_LIMIT = 0.024
+    WRENCH_FAN_TORQUE_LIMIT = 0.030
+    WRENCH_FAN_CLOSE_TORQUE_LIMIT = 0.036
     WRENCH_CONTROL_DT = 0.04
-    LINEAR_MAX_SPEED = 0.20
-    LINEAR_VELOCITY_GAIN = 1.35
-    LINEAR_ACCEL_GAIN = 2.90
-    WRENCH_BRAKE_SAFETY = 0.62
-    WRENCH_NAV_DELAY_COMP = 0.16
-    ANGULAR_MAX_SPEED = 0.40
-    ANGULAR_RATE_GAIN = 1.70
-    ANGULAR_TORQUE_GAIN = 3.40
-    WRENCH_POS_TOL = 0.055
-    WRENCH_ATT_TOL_DEG = 4.5
-    WRENCH_VEL_TOL = 0.036
-    WRENCH_OMEGA_TOL = 0.060
-    WRENCH_HOLD_TIME = 0.08
+    LINEAR_MAX_SPEED = 0.29
+    LINEAR_VELOCITY_GAIN = 2.10
+    LINEAR_ACCEL_GAIN = 3.55
+    WRENCH_BRAKE_SAFETY = 0.615
+    WRENCH_NAV_DELAY_COMP = 0.29
+    ANGULAR_MAX_SPEED = 0.47
+    ANGULAR_RATE_GAIN = 2.05
+    ANGULAR_TORQUE_GAIN = 3.65
+    WRENCH_POS_TOL = 0.054
+    WRENCH_ATT_TOL_DEG = 5.6
+    WRENCH_VEL_TOL = 0.048
+    WRENCH_OMEGA_TOL = 0.068
+    WRENCH_HOLD_TIME = 0.22
 
     # 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
     FAN_WP = (
@@ -73,8 +74,8 @@ class UserTemplate:
     CHECKPOINT_CANCEL_TIMEOUT = 4.0
     FINISH_RESERVE = 8.0
     CHECKPOINT_EVENT_RESERVE = 2.0
-    MOVE_TIMEOUT_SCALE = 1.35
-    MIN_MOVE_TIMEOUT = 10.0
+    MOVE_TIMEOUT_SCALE = 1.45
+    MIN_MOVE_TIMEOUT = 13.0
     MAX_MOVE_RETRIES = 1
     MAX_SCORE_CORRECTIONS = 1
     SCORE_RETRY_SLACK = 3.0
@@ -83,18 +84,18 @@ class UserTemplate:
     NAVIGATION_STARTUP_TIMEOUT = 30.0
     EXACT_ROUTE_LIMIT = 14
     TRANS_SKIP_THRESHOLD = 0.03
-    TRANS_ACCEL_EFF = 0.017
+    TRANS_ACCEL_EFF = 0.021
     TRANS_CRUISE_DIST = 1.4
-    TRANS_CRUISE_SPEED = 0.19
+    TRANS_CRUISE_SPEED = 0.25
     ROT_SKIP_THRESHOLD = 0.02
-    ROT_ACCEL_EFF = 0.16
+    ROT_ACCEL_EFF = 0.18
     ROT_CRUISE_ANGLE = 0.9
-    ROT_CRUISE_SPEED = 0.38
-    ROUTE_SETTLE_TIME = 1.4
-    STABLE_LINEAR_SPEED = 0.036
-    STABLE_ANGULAR_SPEED = 0.060
-    STABLE_HOLD_TIME = 0.10
-    STABLE_WAIT_TIMEOUT = 0.50
+    ROT_CRUISE_SPEED = 0.45
+    ROUTE_SETTLE_TIME = 1.2
+    STABLE_LINEAR_SPEED = 0.048
+    STABLE_ANGULAR_SPEED = 0.068
+    STABLE_HOLD_TIME = 0.22
+    STABLE_WAIT_TIMEOUT = 0.55
     READY_NAVIGATION_STATES = (
         NavigationStatus.NAV_FUSION,
         NavigationStatus.NAV_SLAM,
@@ -804,17 +805,46 @@ class UserTemplate:
             weights = cls.FAN_WP if wrench[k] >= 0.0 else cls.FAN_WM
             for fan_idx in range(8):
                 forces[fan_idx] += weights[fan_idx][k] * mag
+        # Match fsm thrust_allocator common-mode subtraction.
+        min_f = min(forces)
+        if min_f > 0.0:
+            forces = [val - min_f for val in forces]
         return forces
 
     @classmethod
-    def _available_axis_force(cls, dir_body, torque_fan_forces):
-        unit_forces = cls._fan_forces(dir_body, (0.0, 0.0, 0.0))
-        limit = 0.15
-        for idx in range(8):
-            if unit_forces[idx] > 1e-9:
-                avail = max(0.002, cls.WRENCH_FAN_TOTAL_LIMIT - torque_fan_forces[idx])
-                limit = min(limit, avail / unit_forces[idx])
-        return max(0.01, limit)
+    def _available_axis_force(cls, dir_body, torque_body, headroom_scale=1.0):
+        t_scaled = (
+            torque_body[0] * headroom_scale,
+            torque_body[1] * headroom_scale,
+            torque_body[2] * headroom_scale,
+        )
+        lo = 0.0
+        hi = 0.19
+        for _ in range(18):
+            mid = 0.5 * (lo + hi)
+            f_try = (dir_body[0] * mid, dir_body[1] * mid, dir_body[2] * mid)
+            if max(cls._fan_forces(f_try, t_scaled)) <= cls.WRENCH_FAN_TOTAL_LIMIT:
+                lo = mid
+            else:
+                hi = mid
+        return max(0.01, lo)
+
+    @classmethod
+    def _scale_force_for_fan_limit(cls, force_body, torque_body):
+        if max(cls._fan_forces(force_body, torque_body)) <= cls.WRENCH_FAN_TOTAL_LIMIT:
+            return force_body
+        if max(cls._fan_forces((0.0, 0.0, 0.0), torque_body)) >= cls.WRENCH_FAN_TOTAL_LIMIT:
+            return (0.0, 0.0, 0.0)
+        lo = 0.0
+        hi = 1.0
+        for _ in range(18):
+            mid = 0.5 * (lo + hi)
+            f_try = (force_body[0] * mid, force_body[1] * mid, force_body[2] * mid)
+            if max(cls._fan_forces(f_try, torque_body)) <= cls.WRENCH_FAN_TOTAL_LIMIT:
+                lo = mid
+            else:
+                hi = mid
+        return (force_body[0] * lo, force_body[1] * lo, force_body[2] * lo)
 
     @classmethod
     def _max_axis_torque(cls, axis_body):
@@ -882,7 +912,8 @@ class UserTemplate:
         target_pos = (float(target_position[0]), float(target_position[1]), float(target_position[2]))
         q_goal_static = self._normalize_quaternion(aimed_orientation)
         pos_tol = self.WRENCH_POS_TOL
-        proj_pos_limit = max(pos_tol * 1.25, 0.070)
+        soft_pos_limit = max(pos_tol, 0.056)
+        proj_pos_limit = max(pos_tol * 1.18, 0.066)
         att_tol_deg = self.WRENCH_ATT_TOL_DEG
         marker_pos = None
         ref_q = q_goal_static
@@ -891,8 +922,9 @@ class UserTemplate:
         if score_checkpoint is not None:
             dist_bands = score_checkpoint.get('distance_bands') or []
             if dist_bands:
-                pos_tol = min(pos_tol, dist_bands[0][0] * 0.55)
-                proj_pos_limit = min(proj_pos_limit, dist_bands[0][0] * 0.70)
+                pos_tol = min(pos_tol, dist_bands[0][0] * 0.54)
+                soft_pos_limit = min(soft_pos_limit, dist_bands[0][0] * 0.56)
+                proj_pos_limit = min(proj_pos_limit, dist_bands[0][0] * 0.66)
             if self._sim_mode != 'beginners':
                 marker_pos = score_checkpoint.get('marker_position')
                 if score_checkpoint.get('quaternion') is not None:
@@ -900,20 +932,25 @@ class UserTemplate:
                 cent_bands = score_checkpoint.get('centering_bands') or []
                 roll_bands = score_checkpoint.get('roll_bands') or []
                 if cent_bands:
-                    att_tol_deg = min(6.0, cent_bands[0][0] * 0.60)
-                    cent_limit = cent_bands[0][0] * 0.55
+                    att_tol_deg = min(self.WRENCH_ATT_TOL_DEG, cent_bands[0][0] * 0.56)
+                    cent_limit = cent_bands[0][0] * 0.54
                 if roll_bands:
-                    att_tol_deg = min(att_tol_deg if cent_bands else 6.0, roll_bands[0][0] * 0.60)
-                    roll_limit = roll_bands[0][0] * 0.55
+                    att_tol_deg = min(
+                        att_tol_deg if cent_bands else self.WRENCH_ATT_TOL_DEG,
+                        roll_bands[0][0] * 0.56,
+                    )
+                    roll_limit = roll_bands[0][0] * 0.54
 
         rospy.loginfo(
             'Moving robot to checkpoint %d via simultaneous linear /ctl/wrench (timeout=%.1f s)',
             checkpoint_id, timeout)
         start_sim = self._now_sec()
         deadline = start_sim + max(0.0, timeout)
-        soft_deadline = start_sim + max(2.0, timeout * 0.85)
-        wall_deadline = time.monotonic() + max(30.0, timeout * 6.0)
+        soft_deadline = start_sim + max(2.0, timeout * 0.88)
+        wall_deadline = time.monotonic() + max(45.0, timeout * 8.0)
         stable_since = None
+        soft_stable_since = None
+        marker_aim_active = False
         try:
             while not rospy.is_shutdown() and self._now_sec() < deadline and time.monotonic() < wall_deadline:
                 now = self._now_sec()
@@ -963,17 +1000,15 @@ class UserTemplate:
                         if roll_err > roll_limit:
                             in_score_band = False
 
-                # Only re-aim off target once inside pos_tol if lateral offset misses marker band.
+                # Latch off-target marker re-aim with hysteresis so orientation stays steady.
+                if marker_pos is not None and dist <= pos_tol and not in_score_band:
+                    marker_aim_active = True
+                elif marker_pos is None or dist > pos_tol * 1.35:
+                    marker_aim_active = False
                 q_goal = (
                     self._marker_aimed_quaternion(pos, marker_pos, ref_q)
-                    if marker_pos is not None and dist <= pos_tol and not in_score_band
-                    else q_goal_static
+                    if marker_aim_active else q_goal_static
                 )
-                torque_limit = (
-                    self.WRENCH_FAN_CLOSE_TORQUE_LIMIT
-                    if dist <= 0.12 else self.WRENCH_FAN_TORQUE_LIMIT
-                )
-
                 # Compute attitude torque FIRST so translation knows exact remaining fan headroom.
                 dot_q = sum(q_goal[i] * q_m[i] for i in range(4))
                 q_target = [-v for v in q_goal] if dot_q < 0.0 else q_goal
@@ -983,6 +1018,13 @@ class UserTemplate:
                     qe = [-v for v in qe]
                 sin_half = math.sqrt(qe[0] * qe[0] + qe[1] * qe[1] + qe[2] * qe[2])
                 theta = 2.0 * math.atan2(sin_half, qe[3])
+                ang_deg = math.degrees(theta)
+                if dist <= 0.12:
+                    torque_limit = self.WRENCH_FAN_CLOSE_TORQUE_LIMIT
+                elif dist > 1.20 and ang_deg < 120.0:
+                    torque_limit = self.WRENCH_FAN_FAR_TORQUE_LIMIT
+                else:
+                    torque_limit = self.WRENCH_FAN_TORQUE_LIMIT
                 if sin_half > 1e-7:
                     err_axis = (-qe[0] / sin_half, -qe[1] / sin_half, -qe[2] / sin_half)
                     alpha_avail = (self._max_axis_torque(err_axis) *
@@ -1007,20 +1049,22 @@ class UserTemplate:
                 if max_fj_t > torque_limit:
                     ratio_t = torque_limit / max_fj_t
                     t_body = [val * ratio_t for val in t_body]
-                    fj_t = [val * ratio_t for val in fj_t]
 
-                # Latency-compensated safe linear velocity-ramping using post-torque braking headroom.
+                # Latency-compensated braking using worst of current and target orientations.
                 if dist > 1e-6:
                     dir_world = (dx / dist, dy / dist, dz / dist)
-                    brake_dir_body = self._rotate_vector(
-                        (-dir_world[0], -dir_world[1], -dir_world[2]), q_m_conj)
+                    brake_dir_world = (-dir_world[0], -dir_world[1], -dir_world[2])
+                    brake_dir_body = self._rotate_vector(brake_dir_world, q_m_conj)
+                    brake_dir_target = self._rotate_vector(brake_dir_world, q_target_conj)
                     rot_headroom_scale = (
                         0.20 if dist > 0.85 else
                         (1.0 if dist < 0.45 else 1.0 - 0.80 * (dist - 0.45) / 0.40)
                     )
-                    fj_t_brake = [val * rot_headroom_scale for val in fj_t]
-                    a_brake = (self._available_axis_force(brake_dir_body, fj_t_brake) *
-                               self.WRENCH_BRAKE_SAFETY) / self.BODY_MASS
+                    avail_force = min(
+                        self._available_axis_force(brake_dir_body, t_body, rot_headroom_scale),
+                        self._available_axis_force(brake_dir_target, t_body, rot_headroom_scale),
+                    )
+                    a_brake = (avail_force * self.WRENCH_BRAKE_SAFETY) / self.BODY_MASS
                     v_along = vel[0] * dir_world[0] + vel[1] * dir_world[1] + vel[2] * dir_world[2]
                     d_eff = max(0.0, dist - self.WRENCH_NAV_DELAY_COMP * max(0.0, v_along))
                     v_speed = min(
@@ -1040,27 +1084,15 @@ class UserTemplate:
                     accel_gain * (v_ref[2] - vel[2]),
                 )
                 f_world = (a_cmd[0] * self.BODY_MASS, a_cmd[1] * self.BODY_MASS, a_cmd[2] * self.BODY_MASS)
-                f_body = self._rotate_vector(f_world, q_m_conj)
-
-                # Scale force cleanly so no fan exceeds WRENCH_FAN_TOTAL_LIMIT (< 0.06 N).
-                fj_tot = self._fan_forces(f_body, t_body)
-                if max(fj_tot) > self.WRENCH_FAN_TOTAL_LIMIT:
-                    fj_f = self._fan_forces(f_body, (0.0, 0.0, 0.0))
-                    scale_f = 1.0
-                    for idx in range(8):
-                        if fj_f[idx] > 1e-9:
-                            avail = max(0.002, self.WRENCH_FAN_TOTAL_LIMIT - fj_t[idx])
-                            scale_f = min(scale_f, avail / fj_f[idx])
-                    scale_f = max(0.0, scale_f)
-                    f_body = [val * scale_f for val in f_body]
+                f_body = self._scale_force_for_fan_limit(
+                    self._rotate_vector(f_world, q_m_conj), t_body)
 
                 self._publish_wrench(f_body, t_body)
 
-                ang_deg = math.degrees(theta)
                 speed_ang = math.sqrt(omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2])
-                proj_dx = (pos[0] + vel[0] * 0.25) - target_pos[0]
-                proj_dy = (pos[1] + vel[1] * 0.25) - target_pos[1]
-                proj_dz = (pos[2] + vel[2] * 0.25) - target_pos[2]
+                proj_dx = (pos[0] + vel[0] * 0.28) - target_pos[0]
+                proj_dy = (pos[1] + vel[1] * 0.28) - target_pos[1]
+                proj_dz = (pos[2] + vel[2] * 0.28) - target_pos[2]
                 dist_proj = math.sqrt(proj_dx * proj_dx + proj_dy * proj_dy + proj_dz * proj_dz)
 
                 now = self._now_sec()
@@ -1072,14 +1104,22 @@ class UserTemplate:
                     elif now - stable_since >= self.WRENCH_HOLD_TIME:
                         self._publish_zero_wrench()
                         return True
-                elif (now >= soft_deadline and dist <= max(pos_tol, 0.06) and in_score_band and
-                        speed_lin <= 0.050 and speed_ang <= 0.070):
-                    rospy.loginfo('Checkpoint %d soft-settled inside scoring band (dist=%.3f m v=%.3f m/s)',
-                                  checkpoint_id, dist, speed_lin)
-                    self._publish_zero_wrench()
-                    return True
                 else:
                     stable_since = None
+
+                if (now >= soft_deadline and dist <= soft_pos_limit and
+                        dist_proj <= proj_pos_limit and
+                        ang_deg <= max(att_tol_deg, 6.0) and in_score_band and
+                        speed_lin <= self.WRENCH_VEL_TOL and speed_ang <= self.WRENCH_OMEGA_TOL):
+                    if soft_stable_since is None:
+                        soft_stable_since = now
+                    elif now - soft_stable_since >= self.WRENCH_HOLD_TIME:
+                        rospy.loginfo('Checkpoint %d soft-settled inside scoring band (dist=%.3f m v=%.3f m/s)',
+                                      checkpoint_id, dist, speed_lin)
+                        self._publish_zero_wrench()
+                        return True
+                else:
+                    soft_stable_since = None
 
                 time.sleep(self.WRENCH_CONTROL_DT)
 

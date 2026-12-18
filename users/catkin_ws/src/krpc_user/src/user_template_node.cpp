@@ -51,23 +51,24 @@ namespace {
 const bool kUseWrenchControl = true;
 const double kBodyMass = 3.216;
 const double kBodyInertia = 0.0136;
-const double kWrenchFanTotalLimit = 0.056;
-const double kWrenchFanTorqueLimit = 0.028;
-const double kWrenchFanCloseTorqueLimit = 0.032;
+const double kWrenchFanTotalLimit = 0.058;
+const double kWrenchFanFarTorqueLimit = 0.024;
+const double kWrenchFanTorqueLimit = 0.030;
+const double kWrenchFanCloseTorqueLimit = 0.036;
 const double kWrenchControlDt = 0.04;
-const double kLinearMaxSpeed = 0.20;
-const double kLinearVelocityGain = 1.35;
-const double kLinearAccelGain = 2.90;
-const double kWrenchBrakeSafety = 0.62;
-const double kWrenchNavDelayComp = 0.16;
-const double kAngularMaxSpeed = 0.40;
-const double kAngularRateGain = 1.70;
-const double kAngularTorqueGain = 3.40;
-const double kWrenchPosTol = 0.055;
-const double kWrenchAttTolDeg = 4.5;
-const double kWrenchVelTol = 0.036;
-const double kWrenchOmegaTol = 0.060;
-const double kWrenchHoldTime = 0.08;
+const double kLinearMaxSpeed = 0.29;
+const double kLinearVelocityGain = 2.10;
+const double kLinearAccelGain = 3.55;
+const double kWrenchBrakeSafety = 0.615;
+const double kWrenchNavDelayComp = 0.29;
+const double kAngularMaxSpeed = 0.47;
+const double kAngularRateGain = 2.05;
+const double kAngularTorqueGain = 3.65;
+const double kWrenchPosTol = 0.054;
+const double kWrenchAttTolDeg = 5.6;
+const double kWrenchVelTol = 0.048;
+const double kWrenchOmegaTol = 0.068;
+const double kWrenchHoldTime = 0.22;
 
 // 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
 const double kFanWp[8][6] = {
@@ -99,8 +100,8 @@ const double kCheckpointCancelTimeout = 4.0;
 const double kFinishReserve = 8.0;
 const double kNavigationStartupTimeout = 30.0;
 const double kCheckpointEventReserve = 2.0;
-const double kMoveTimeoutScale = 1.35;
-const double kMinMoveTimeout = 10.0;
+const double kMoveTimeoutScale = 1.45;
+const double kMinMoveTimeout = 13.0;
 const double kScoreRetrySlack = 3.0;
 const double kScoreRetryMarginFactor = 1.25;
 const double kPositionLockMarginRatio = 0.85;
@@ -109,18 +110,18 @@ const int kMaxScoreCorrections = 1;
 
 // Simultaneous wrench route model (or fallback ctl_only model when !kUseWrenchControl).
 const double kTransSkipThreshold = 0.03;    // m
-const double kTransAccelEff = 0.017;        // m/s^2 effective net accel
+const double kTransAccelEff = 0.021;        // m/s^2 effective net accel
 const double kTransCruiseDist = 1.4;        // m
-const double kTransCruiseSpeed = 0.19;      // m/s
+const double kTransCruiseSpeed = 0.25;      // m/s
 const double kRotSkipThreshold = 0.02;      // rad
-const double kRotAccelEff = 0.16;           // rad/s^2 effective net alpha
+const double kRotAccelEff = 0.18;           // rad/s^2 effective net alpha
 const double kRotCruiseAngle = 0.9;         // rad
-const double kRotCruiseSpeed = 0.38;        // rad/s
-const double kSettleTime = 1.4;             // s
-const double kStableLinearSpeed = 0.036;
-const double kStableAngularSpeed = 0.060;
-const double kStableHoldTime = 0.10;
-const double kStableWaitTimeout = 0.50;
+const double kRotCruiseSpeed = 0.45;        // rad/s
+const double kSettleTime = 1.2;             // s
+const double kStableLinearSpeed = 0.048;
+const double kStableAngularSpeed = 0.068;
+const double kStableHoldTime = 0.22;
+const double kStableWaitTimeout = 0.55;
 const std::size_t kExactRouteLimit = 14;  // Held-Karp cycle is used up to this many checkpoints
 
 struct CheckpointTarget {
@@ -354,20 +355,66 @@ std::array<double, 8> fanForces(const std::array<double, 3>& force_body,
             forces[fan] += weights[fan][k] * mag;
         }
     }
+    // Match fsm thrust_allocator common-mode subtraction.
+    const double min_f = *std::min_element(forces.begin(), forces.end());
+    if (min_f > 0.0) {
+        for (int fan = 0; fan < 8; ++fan) {
+            forces[fan] -= min_f;
+        }
+    }
     return forces;
 }
 
 double availableAxisForce(const std::array<double, 3>& dir_body,
-                          const std::array<double, 8>& torque_fan_forces) {
-    const std::array<double, 8> unit_forces = fanForces(dir_body, {{0.0, 0.0, 0.0}});
-    double limit = 0.15;
-    for (int idx = 0; idx < 8; ++idx) {
-        if (unit_forces[idx] > 1e-9) {
-            const double avail = std::max(0.002, kWrenchFanTotalLimit - torque_fan_forces[idx]);
-            limit = std::min(limit, avail / unit_forces[idx]);
+                          const std::array<double, 3>& torque_body,
+                          double headroom_scale = 1.0) {
+    const std::array<double, 3> t_scaled{{
+        torque_body[0] * headroom_scale,
+        torque_body[1] * headroom_scale,
+        torque_body[2] * headroom_scale
+    }};
+    double lo = 0.0;
+    double hi = 0.19;
+    for (int iter = 0; iter < 18; ++iter) {
+        const double mid = 0.5 * (lo + hi);
+        const std::array<double, 3> f_try{{
+            dir_body[0] * mid, dir_body[1] * mid, dir_body[2] * mid
+        }};
+        const std::array<double, 8> fj = fanForces(f_try, t_scaled);
+        if (*std::max_element(fj.begin(), fj.end()) <= kWrenchFanTotalLimit) {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-    return std::max(0.01, limit);
+    return std::max(0.01, lo);
+}
+
+std::array<double, 3> scaleForceForFanLimit(const std::array<double, 3>& force_body,
+                                            const std::array<double, 3>& torque_body) {
+    const std::array<double, 8> fj_full = fanForces(force_body, torque_body);
+    if (*std::max_element(fj_full.begin(), fj_full.end()) <= kWrenchFanTotalLimit) {
+        return force_body;
+    }
+    const std::array<double, 8> fj_t = fanForces({{0.0, 0.0, 0.0}}, torque_body);
+    if (*std::max_element(fj_t.begin(), fj_t.end()) >= kWrenchFanTotalLimit) {
+        return {{0.0, 0.0, 0.0}};
+    }
+    double lo = 0.0;
+    double hi = 1.0;
+    for (int iter = 0; iter < 18; ++iter) {
+        const double mid = 0.5 * (lo + hi);
+        const std::array<double, 3> f_try{{
+            force_body[0] * mid, force_body[1] * mid, force_body[2] * mid
+        }};
+        const std::array<double, 8> fj = fanForces(f_try, torque_body);
+        if (*std::max_element(fj.begin(), fj.end()) <= kWrenchFanTotalLimit) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return {{force_body[0] * lo, force_body[1] * lo, force_body[2] * lo}};
 }
 
 double maxAxisTorque(const std::array<double, 3>& axis_body) {
@@ -1268,7 +1315,8 @@ private:
         }
         const geometry_msgs::Quaternion q_goal_static = normalizedQuaternion(aimed_orientation);
         double pos_tol = kWrenchPosTol;
-        double proj_pos_limit = std::max(pos_tol * 1.25, 0.070);
+        double soft_pos_limit = std::max(pos_tol, 0.056);
+        double proj_pos_limit = std::max(pos_tol * 1.18, 0.066);
         double att_tol_deg = kWrenchAttTolDeg;
         bool use_dynamic_marker = false;
         geometry_msgs::Point marker_pos;
@@ -1277,9 +1325,11 @@ private:
         double roll_limit = -1.0;
         if (score_checkpoint) {
             if (!score_checkpoint->distance_bands.empty()) {
-                pos_tol = std::min(pos_tol, score_checkpoint->distance_bands.front().first * 0.55);
+                pos_tol = std::min(pos_tol, score_checkpoint->distance_bands.front().first * 0.54);
+                soft_pos_limit = std::min(
+                    soft_pos_limit, score_checkpoint->distance_bands.front().first * 0.56);
                 proj_pos_limit = std::min(
-                    proj_pos_limit, score_checkpoint->distance_bands.front().first * 0.70);
+                    proj_pos_limit, score_checkpoint->distance_bands.front().first * 0.66);
             }
             if (sim_mode_ != "beginners") {
                 if (score_checkpoint->has_marker) {
@@ -1288,13 +1338,16 @@ private:
                 }
                 ref_q = normalizedQuaternion(score_checkpoint->pose.pose.orientation);
                 if (!score_checkpoint->centering_bands.empty()) {
-                    att_tol_deg = std::min(6.0, score_checkpoint->centering_bands.front().first * 0.60);
-                    cent_limit = score_checkpoint->centering_bands.front().first * 0.55;
+                    att_tol_deg = std::min(
+                        kWrenchAttTolDeg, score_checkpoint->centering_bands.front().first * 0.56);
+                    cent_limit = score_checkpoint->centering_bands.front().first * 0.54;
                 }
                 if (!score_checkpoint->roll_bands.empty()) {
-                    const double base_att = score_checkpoint->centering_bands.empty() ? 6.0 : att_tol_deg;
-                    att_tol_deg = std::min(base_att, score_checkpoint->roll_bands.front().first * 0.60);
-                    roll_limit = score_checkpoint->roll_bands.front().first * 0.55;
+                    const double base_att =
+                        score_checkpoint->centering_bands.empty() ? kWrenchAttTolDeg : att_tol_deg;
+                    att_tol_deg = std::min(
+                        base_att, score_checkpoint->roll_bands.front().first * 0.56);
+                    roll_limit = score_checkpoint->roll_bands.front().first * 0.54;
                 }
             }
         }
@@ -1304,10 +1357,12 @@ private:
         const double pi = std::acos(-1.0);
         const double start_sim = nowSec();
         const double deadline = start_sim + std::max(0.0, timeout);
-        const double soft_deadline = start_sim + std::max(2.0, timeout * 0.85);
+        const double soft_deadline = start_sim + std::max(2.0, timeout * 0.88);
         const ros::WallTime wall_deadline =
-            ros::WallTime::now() + ros::WallDuration(std::max(30.0, timeout * 6.0));
+            ros::WallTime::now() + ros::WallDuration(std::max(45.0, timeout * 8.0));
         double stable_since = -1.0;
+        double soft_stable_since = -1.0;
+        bool marker_aim_active = false;
         ZeroWrenchGuard guard(this);
 
         while (ros::ok() && nowSec() < deadline && ros::WallTime::now() < wall_deadline) {
@@ -1385,14 +1440,16 @@ private:
                 }
             }
 
-            // Only re-aim off target once inside pos_tol if lateral offset misses marker band.
+            // Latch off-target marker re-aim with hysteresis so orientation stays steady.
+            if (use_dynamic_marker && dist <= pos_tol && !in_score_band) {
+                marker_aim_active = true;
+            } else if (!use_dynamic_marker || dist > pos_tol * 1.35) {
+                marker_aim_active = false;
+            }
             const geometry_msgs::Quaternion q_goal =
-                (use_dynamic_marker && dist <= pos_tol && !in_score_band)
+                marker_aim_active
                     ? markerAimedQuaternion(pos, marker_pos, true, ref_q)
                     : q_goal_static;
-            const double torque_limit =
-                (dist <= 0.12) ? kWrenchFanCloseTorqueLimit : kWrenchFanTorqueLimit;
-
             // Compute attitude torque FIRST so translation knows exact remaining fan headroom.
             const double dot_q = quaternionDot(q_goal, q_m);
             geometry_msgs::Quaternion q_target = q_goal;
@@ -1416,6 +1473,13 @@ private:
             }
             const double sin_half = std::sqrt(qe.x * qe.x + qe.y * qe.y + qe.z * qe.z);
             const double theta = 2.0 * std::atan2(sin_half, qe.w);
+            const double ang_deg = theta * 180.0 / pi;
+            double torque_limit = kWrenchFanTorqueLimit;
+            if (dist <= 0.12) {
+                torque_limit = kWrenchFanCloseTorqueLimit;
+            } else if (dist > 1.20 && ang_deg < 120.0) {
+                torque_limit = kWrenchFanFarTorqueLimit;
+            }
             std::array<double, 3> wc{{0.0, 0.0, 0.0}};
             if (sin_half > 1e-7) {
                 const std::array<double, 3> err_axis{{
@@ -1441,22 +1505,22 @@ private:
             if (max_fj_t > torque_limit) {
                 const double ratio_t = torque_limit / max_fj_t;
                 for (int i = 0; i < 3; ++i) t_body[i] *= ratio_t;
-                for (int i = 0; i < 8; ++i) fj_t[i] *= ratio_t;
             }
 
-            // Latency-compensated safe linear velocity-ramping using post-torque braking headroom.
+            // Latency-compensated braking using worst of current and target orientations.
             std::array<double, 3> v_ref{{0.0, 0.0, 0.0}};
             if (dist > 1e-6) {
                 const std::array<double, 3> dir_world{{dx / dist, dy / dist, dz / dist}};
                 const std::array<double, 3> brake_dir_world{{-dir_world[0], -dir_world[1], -dir_world[2]}};
                 const std::array<double, 3> brake_dir_body = rotateVector(brake_dir_world, q_m_conj);
+                const std::array<double, 3> brake_dir_target = rotateVector(brake_dir_world, q_target_conj);
                 const double rot_headroom_scale =
                     (dist > 0.85) ? 0.20 :
                     ((dist < 0.45) ? 1.0 : (1.0 - 0.80 * (dist - 0.45) / 0.40));
-                std::array<double, 8> fj_t_brake = fj_t;
-                for (int i = 0; i < 8; ++i) fj_t_brake[i] *= rot_headroom_scale;
-                const double a_brake =
-                    (availableAxisForce(brake_dir_body, fj_t_brake) * kWrenchBrakeSafety) / kBodyMass;
+                const double avail_force = std::min(
+                    availableAxisForce(brake_dir_body, t_body, rot_headroom_scale),
+                    availableAxisForce(brake_dir_target, t_body, rot_headroom_scale));
+                const double a_brake = (avail_force * kWrenchBrakeSafety) / kBodyMass;
                 const double v_along =
                     vel.x * dir_world[0] + vel.y * dir_world[1] + vel.z * dir_world[2];
                 const double d_eff = std::max(0.0, dist - kWrenchNavDelayComp * std::max(0.0, v_along));
@@ -1474,30 +1538,15 @@ private:
                 accel_gain * (v_ref[1] - vel.y) * kBodyMass,
                 accel_gain * (v_ref[2] - vel.z) * kBodyMass
             }};
-            std::array<double, 3> f_body = rotateVector(f_world, q_m_conj);
-
-            // Scale force cleanly so no fan exceeds kWrenchFanTotalLimit (< 0.06 N).
-            const std::array<double, 8> fj_tot = fanForces(f_body, t_body);
-            if (*std::max_element(fj_tot.begin(), fj_tot.end()) > kWrenchFanTotalLimit) {
-                const std::array<double, 8> fj_f = fanForces(f_body, {{0.0, 0.0, 0.0}});
-                double scale_f = 1.0;
-                for (int idx = 0; idx < 8; ++idx) {
-                    if (fj_f[idx] > 1e-9) {
-                        const double avail = std::max(0.002, kWrenchFanTotalLimit - fj_t[idx]);
-                        scale_f = std::min(scale_f, avail / fj_f[idx]);
-                    }
-                }
-                scale_f = std::max(0.0, scale_f);
-                for (int i = 0; i < 3; ++i) f_body[i] *= scale_f;
-            }
+            const std::array<double, 3> f_body =
+                scaleForceForFanLimit(rotateVector(f_world, q_m_conj), t_body);
 
             publishWrench(f_body, t_body);
 
-            const double ang_deg = theta * 180.0 / pi;
             const double speed_ang = std::sqrt(omega.x * omega.x + omega.y * omega.y + omega.z * omega.z);
-            const double proj_dx = (pos.x + vel.x * 0.25) - target_position.x;
-            const double proj_dy = (pos.y + vel.y * 0.25) - target_position.y;
-            const double proj_dz = (pos.z + vel.z * 0.25) - target_position.z;
+            const double proj_dx = (pos.x + vel.x * 0.28) - target_position.x;
+            const double proj_dy = (pos.y + vel.y * 0.28) - target_position.y;
+            const double proj_dz = (pos.z + vel.z * 0.28) - target_position.z;
             const double dist_proj = std::sqrt(proj_dx * proj_dx + proj_dy * proj_dy + proj_dz * proj_dz);
             const double hold_now = nowSec();
             if (dist <= pos_tol && dist_proj <= proj_pos_limit &&
@@ -1508,13 +1557,22 @@ private:
                 } else if (hold_now - stable_since >= kWrenchHoldTime) {
                     return kWrenchSuccess;
                 }
-            } else if (hold_now >= soft_deadline && dist <= std::max(pos_tol, 0.06) &&
-                       in_score_band && speed_lin <= 0.050 && speed_ang <= 0.070) {
-                ROS_INFO("Checkpoint %d soft-settled inside scoring band (dist=%.3f m v=%.3f m/s)",
-                         checkpoint_id, dist, speed_lin);
-                return kWrenchSuccess;
             } else {
                 stable_since = -1.0;
+            }
+            if (hold_now >= soft_deadline && dist <= soft_pos_limit &&
+                dist_proj <= proj_pos_limit &&
+                ang_deg <= std::max(att_tol_deg, 6.0) && in_score_band &&
+                speed_lin <= kWrenchVelTol && speed_ang <= kWrenchOmegaTol) {
+                if (soft_stable_since < 0.0) {
+                    soft_stable_since = hold_now;
+                } else if (hold_now - soft_stable_since >= kWrenchHoldTime) {
+                    ROS_INFO("Checkpoint %d soft-settled inside scoring band (dist=%.3f m v=%.3f m/s)",
+                             checkpoint_id, dist, speed_lin);
+                    return kWrenchSuccess;
+                }
+            } else {
+                soft_stable_since = -1.0;
             }
 
             ros::WallDuration(kWrenchControlDt).sleep();
