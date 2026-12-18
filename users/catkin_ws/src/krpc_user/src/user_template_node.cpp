@@ -16,11 +16,13 @@
 #include <platform_msgs/UserLogic.h>
 #include <platform_msgs/StopProcessingUserNode.h>
 #include <geometry_msgs/PoseStamped.h>
+#include <geometry_msgs/WrenchStamped.h>
 #include <ib2_msgs/Navigation.h>
 #include <ib2_msgs/NavigationStatus.h>
 #include <ib2_msgs/CtlCommandAction.h>
 #include <ib2_msgs/CtlCommandGoal.h>
 #include <ib2_msgs/CtlCommandResult.h>
+#include <ib2_msgs/CtlStatus.h>
 #include <ib2_msgs/CtlStatusType.h>
 #include <krpc_ib2_msgs/CheckPoints.h>
 #include <krpc_ib2_msgs/MissionFinished.h>
@@ -31,6 +33,7 @@
 #include <boost/property_tree/ptree.hpp>
 #include <boost/optional.hpp>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -45,27 +48,77 @@
 #include <vector>
 
 namespace {
+const bool kUseWrenchControl = true;
+const double kBodyMass = 3.216;
+const double kBodyInertia = 0.0136;
+const double kWrenchFanTotalLimit = 0.056;
+const double kWrenchFanTorqueLimit = 0.026;
+const double kWrenchControlDt = 0.04;
+const double kLinearMaxSpeed = 0.28;
+const double kLinearVelocityGain = 1.05;
+const double kLinearAccelGain = 1.80;
+const double kAngularMaxSpeed = 0.35;
+const double kAngularRateGain = 1.00;
+const double kAngularTorqueGain = 2.80;
+const double kWrenchPosTol = 0.05;
+const double kWrenchAttTolDeg = 3.5;
+const double kWrenchVelTol = 0.015;
+const double kWrenchOmegaTol = 0.035;
+const double kWrenchHoldTime = 0.20;
+
+// 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
+const double kFanWp[8][6] = {
+    {0.0, 0.0, 0.0, 0.0, 0.0, 7.3257},
+    {0.0, 0.6027, 0.0, 19.8198, 0.0, 0.0},
+    {0.0, 0.6027, 0.4911, 0.0, 13.1935, 0.0},
+    {0.0, 0.0, 0.4911, 19.8198, 13.1935, 7.3257},
+    {0.3315, 0.0, 0.4911, 19.8198, 0.0, 0.0},
+    {0.3315, 0.0, 0.0, 0.0, 13.1935, 0.0},
+    {0.3315, 0.6027, 0.0, 19.8198, 13.1935, 7.3257},
+    {0.3315, 0.6027, 0.4911, 0.0, 0.0, 7.3257},
+};
+const double kFanWm[8][6] = {
+    {0.3315, 0.6027, 0.4911, 19.8198, 13.1935, 0.0},
+    {0.3315, 0.0, 0.4911, 0.0, 13.1935, 7.3257},
+    {0.3315, 0.0, 0.0, 19.8198, 0.0, 7.3257},
+    {0.3315, 0.6027, 0.0, 0.0, 0.0, 0.0},
+    {0.0, 0.6027, 0.0, 0.0, 13.1935, 7.3257},
+    {0.0, 0.6027, 0.4911, 19.8198, 0.0, 7.3257},
+    {0.0, 0.0, 0.4911, 0.0, 0.0, 0.0},
+    {0.0, 0.0, 0.0, 19.8198, 13.1935, 0.0},
+};
+
 const double kMissionLimit = 300.0;
-const double kMoveTimeout = 60.0;
+const double kMoveTimeout = 65.0;
 const double kCheckpointTimeout = 6.0;
+const double kCancelTimeout = 10.0;
+const double kCheckpointCancelTimeout = 4.0;
 const double kFinishReserve = 8.0;
 const double kNavigationStartupTimeout = 15.0;
 const double kCheckpointEventReserve = 2.0;
-const double kMoveTimeoutScale = 1.25;
-const double kMinMoveTimeout = 3.0;
+const double kMoveTimeoutScale = 1.35;
+const double kMinMoveTimeout = 10.0;
 const double kScoreRetrySlack = 3.0;
+const double kScoreRetryMarginFactor = 1.25;
+const double kPositionLockMarginRatio = 0.85;
 const int kMaxMoveRetries = 1;
 const int kMaxScoreCorrections = 1;
 
-// Route-planning model. TUNE THESE from the "Leg to N took X s" log lines.
-const double kLinearSpeed = 0.05;    // m/s
-const double kAngularSpeed = 0.2;    // rad/s
-const double kSettleTime = 2.0;      // s per checkpoint (settling + scoring call)
-const double kStableLinearSpeed = 0.01;
-const double kStableAngularSpeed = 0.025;
+// Simultaneous wrench route model (or fallback ctl_only model when !kUseWrenchControl).
+const double kTransSkipThreshold = 0.03;    // m
+const double kTransAccelEff = 0.013;        // m/s^2 effective net accel
+const double kTransCruiseDist = 1.5;        // m
+const double kTransCruiseSpeed = 0.22;      // m/s
+const double kRotSkipThreshold = 0.02;      // rad
+const double kRotAccelEff = 0.12;           // rad/s^2 effective net alpha
+const double kRotCruiseAngle = 1.0;         // rad
+const double kRotCruiseSpeed = 0.32;        // rad/s
+const double kSettleTime = 2.6;             // s
+const double kStableLinearSpeed = 0.015;
+const double kStableAngularSpeed = 0.035;
 const double kStableHoldTime = 0.2;
 const double kStableWaitTimeout = 0.75;
-const std::size_t kExactRouteLimit = 12;  // Held-Karp is used up to this many checkpoints
+const std::size_t kExactRouteLimit = 14;  // Held-Karp is used up to this many checkpoints
 
 struct CheckpointTarget {
     int id;
@@ -89,6 +142,7 @@ struct CheckpointScoreEstimate {
     int level;
     int best_level;
     bool near_margins;
+    bool position_locked;
     std::string details;
 };
 
@@ -166,6 +220,90 @@ double wrappedAngleDifference(double angle) {
     return std::fabs(wrapped - 180.0);
 }
 
+double wrappedSignedAngleDeg(double angle) {
+    double wrapped = std::fmod(angle + 180.0, 360.0);
+    if (wrapped < 0.0) wrapped += 360.0;
+    return wrapped - 180.0;
+}
+
+geometry_msgs::Quaternion multiplyQuaternions(const geometry_msgs::Quaternion& a,
+                                              const geometry_msgs::Quaternion& b) {
+    geometry_msgs::Quaternion out;
+    out.x = a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y;
+    out.y = a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x;
+    out.z = a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w;
+    out.w = a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z;
+    return out;
+}
+
+geometry_msgs::Quaternion quaternionFromVectors(const std::vector<double>& source,
+                                                const std::vector<double>& target) {
+    const std::vector<double> src = unitVector(source);
+    const std::vector<double> dst = unitVector(target);
+    const double dot = std::max(-1.0, std::min(1.0, src[0]*dst[0] + src[1]*dst[1] + src[2]*dst[2]));
+    geometry_msgs::Quaternion q;
+    if (dot > 0.999999) {
+        q.x = q.y = q.z = 0.0;
+        q.w = 1.0;
+        return q;
+    }
+    if (dot < -0.999999) {
+        const std::vector<double> ortho =
+            std::fabs(src[0]) > 0.9 ? std::vector<double>{0.0, 1.0, 0.0}
+                                    : std::vector<double>{1.0, 0.0, 0.0};
+        const std::vector<double> axis = unitVector(std::vector<double>{
+            src[1]*ortho[2] - src[2]*ortho[1],
+            src[2]*ortho[0] - src[0]*ortho[2],
+            src[0]*ortho[1] - src[1]*ortho[0]});
+        q.x = axis[0]; q.y = axis[1]; q.z = axis[2]; q.w = 0.0;
+        return q;
+    }
+    q.x = src[1]*dst[2] - src[2]*dst[1];
+    q.y = src[2]*dst[0] - src[0]*dst[2];
+    q.z = src[0]*dst[1] - src[1]*dst[0];
+    q.w = 1.0 + dot;
+    return normalizedQuaternion(q);
+}
+
+geometry_msgs::Quaternion markerAimedQuaternion(const geometry_msgs::Point& position,
+                                                const geometry_msgs::Point& marker_position,
+                                                bool has_marker,
+                                                const geometry_msgs::Quaternion& reference_q) {
+    const geometry_msgs::Quaternion ref = normalizedQuaternion(reference_q);
+    if (!has_marker) return ref;
+    const std::vector<double> diff{
+        marker_position.x - position.x,
+        marker_position.y - position.y,
+        marker_position.z - position.z};
+    const std::vector<double> view = unitVector(diff);
+    if (view[0]*view[0] + view[1]*view[1] + view[2]*view[2] < 1e-12) return ref;
+    const std::vector<double> ref_forward = rotateForward(ref);
+    geometry_msgs::Quaternion aligned = normalizedQuaternion(
+        multiplyQuaternions(quaternionFromVectors(ref_forward, view), ref));
+    const double target_twist = twistAngleDeg(ref, view);
+    const double pi = std::acos(-1.0);
+    for (int iter = 0; iter < 4; ++iter) {
+        const double roll_delta = wrappedSignedAngleDeg(target_twist - twistAngleDeg(aligned, view));
+        if (std::fabs(roll_delta) < 1e-5) break;
+        const double half = (roll_delta * pi / 180.0) * 0.5;
+        const double sin_half = std::sin(half);
+        geometry_msgs::Quaternion q_roll;
+        q_roll.x = view[0] * sin_half;
+        q_roll.y = view[1] * sin_half;
+        q_roll.z = view[2] * sin_half;
+        q_roll.w = std::cos(half);
+        aligned = normalizedQuaternion(multiplyQuaternions(q_roll, aligned));
+    }
+    return aligned;
+}
+
+std::string toLowerCopy(const char* raw) {
+    std::string value = raw ? raw : "regular";
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    return value;
+}
+
 std::vector<double> readArray(const boost::property_tree::ptree& parent,
                               const std::string& key, std::size_t length) {
     const boost::property_tree::ptree& values = parent.get_child(key);
@@ -188,7 +326,47 @@ double quaternionDot(const geometry_msgs::Quaternion& a, const geometry_msgs::Qu
     return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
 }
 
-// Estimated time for one leg: translation and rotation happen together.
+std::array<double, 3> rotateVector(const std::array<double, 3>& v,
+                                   const geometry_msgs::Quaternion& q) {
+    const double x = q.x, y = q.y, z = q.z, w = q.w;
+    return {{
+        (w*w + x*x - y*y - z*z) * v[0] + 2.0 * (x*y - w*z) * v[1] + 2.0 * (x*z + w*y) * v[2],
+        2.0 * (x*y + w*z) * v[0] + (w*w - x*x + y*y - z*z) * v[1] + 2.0 * (y*z - w*x) * v[2],
+        2.0 * (x*z - w*y) * v[0] + 2.0 * (y*z + w*x) * v[1] + (w*w - x*x - y*y + z*z) * v[2]
+    }};
+}
+
+std::array<double, 8> fanForces(const std::array<double, 3>& force_body,
+                                const std::array<double, 3>& torque_body) {
+    const double wrench[6] = {
+        force_body[0], force_body[1], force_body[2],
+        torque_body[0], torque_body[1], torque_body[2]
+    };
+    std::array<double, 8> forces{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+    for (int k = 0; k < 6; ++k) {
+        const double mag = std::fabs(wrench[k]);
+        if (mag <= 0.0) continue;
+        const double (&weights)[8][6] = wrench[k] >= 0.0 ? kFanWp : kFanWm;
+        for (int fan = 0; fan < 8; ++fan) {
+            forces[fan] += weights[fan][k] * mag;
+        }
+    }
+    return forces;
+}
+
+double maxAxisForce(const std::array<double, 3>& dir_body) {
+    const std::array<double, 8> forces = fanForces(dir_body, {{0.0, 0.0, 0.0}});
+    const double max_f = *std::max_element(forces.begin(), forces.end());
+    return max_f > 1e-9 ? 0.054 / max_f : 0.15;
+}
+
+double maxAxisTorque(const std::array<double, 3>& axis_body) {
+    const std::array<double, 8> forces = fanForces({{0.0, 0.0, 0.0}}, axis_body);
+    const double max_t = *std::max_element(forces.begin(), forces.end());
+    return max_t > 1e-9 ? 0.026 / max_t : 0.005;
+}
+
+// Estimated time for a combined translation/attitude move plus settling.
 double legTime(const geometry_msgs::Point& p1, const geometry_msgs::Quaternion& q1,
                const geometry_msgs::Point& p2, const geometry_msgs::Quaternion& q2) {
     const double dx = p1.x - p2.x;
@@ -197,7 +375,32 @@ double legTime(const geometry_msgs::Point& p1, const geometry_msgs::Quaternion& 
     const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
     const double dot = std::min(1.0, std::fabs(quaternionDot(q1, q2)));
     const double angle = 2.0 * std::acos(dot);
-    return std::max(dist / kLinearSpeed, angle / kAngularSpeed) + kSettleTime;
+
+    if (kUseWrenchControl) {
+        double trans_time = 0.0;
+        if (dist > kTransSkipThreshold) {
+            if (dist <= kTransCruiseDist) {
+                trans_time = 2.0 * std::sqrt(dist / kTransAccelEff);
+            } else {
+                trans_time = 2.0 * std::sqrt(kTransCruiseDist / kTransAccelEff) +
+                             (dist - kTransCruiseDist) / kTransCruiseSpeed;
+            }
+        }
+        double rot_time = 0.0;
+        if (angle > kRotSkipThreshold) {
+            if (angle <= kRotCruiseAngle) {
+                rot_time = 2.0 * std::sqrt(angle / kRotAccelEff);
+            } else {
+                rot_time = 2.0 * std::sqrt(kRotCruiseAngle / kRotAccelEff) +
+                           (angle - kRotCruiseAngle) / kRotCruiseSpeed;
+            }
+        }
+        return std::max(trans_time, rot_time) + kSettleTime;
+    }
+
+    const double trans_time = (dist <= kTransSkipThreshold) ? 0.0 : (4.0 + dist * 13.0);
+    const double rot_time = (angle <= kRotSkipThreshold) ? 0.0 : (4.2 * angle);
+    return std::max(trans_time, rot_time) + 3.5;
 }
 }  // namespace
 
@@ -214,8 +417,18 @@ public:
           started_(false),
           have_navigation_(false),
           have_velocity_(false),
-          navigation_status_(ib2_msgs::NavigationStatus::NAV_OFF) {
+          have_nav_stamp_(false),
+          have_ctl_status_(false),
+          navigation_status_(ib2_msgs::NavigationStatus::NAV_OFF),
+          ctl_status_(-1),
+          goalpoint_id_(-1),
+          sim_mode_(toLowerCopy(std::getenv("SIM_MODE"))),
+          linear_speed_(0.0),
+          angular_speed_(0.0) {
         current_orientation_.w = 1.0;
+        wrench_pub_ = nh_.advertise<geometry_msgs::WrenchStamped>("/ctl/wrench", 1);
+        ctl_status_sub_ = nh_.subscribe("/ctl/status", 1,
+                                        &UserTemplate::ctlStatusCallback, this);
         start_sub_ = nh_.subscribe("/ib2_user/start", 1,
                                    &UserTemplate::startCallback, this);  // DO NOT REMOVE THIS LINE
         navigation_sub_ = nh_.subscribe("/sensor_fusion/navigation", 1,
@@ -238,7 +451,15 @@ public:
     }
 
 private:
+    enum WrenchMoveResult {
+        kWrenchFallback = -1,
+        kWrenchFailed = 0,
+        kWrenchSuccess = 1
+    };
+
     ros::NodeHandle nh_;
+    ros::Publisher wrench_pub_;
+    ros::Subscriber ctl_status_sub_;
     ros::Subscriber start_sub_;
     ros::Subscriber navigation_sub_;
     ros::ServiceServer stop_service_;
@@ -255,12 +476,27 @@ private:
     bool started_;
     bool have_navigation_;
     bool have_velocity_;
+    bool have_nav_stamp_;
+    bool have_ctl_status_;
     int navigation_status_;
+    int ctl_status_;
+    int goalpoint_id_;
+    std::string sim_mode_;
     double linear_speed_;
     double angular_speed_;
     geometry_msgs::Point current_position_;
     geometry_msgs::Quaternion current_orientation_;
+    geometry_msgs::Vector3 linear_velocity_;
+    geometry_msgs::Vector3 angular_velocity_;
+    ros::Time nav_stamp_;
+    ros::WallTime nav_received_at_;
     ros::WallTime mission_started_at_;
+
+    void ctlStatusCallback(const ib2_msgs::CtlStatus::ConstPtr& message) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        ctl_status_ = message->type.type;
+        have_ctl_status_ = true;
+    }
 
     void navigationCallback(const ib2_msgs::Navigation::ConstPtr& message) {
         const geometry_msgs::Point& p = message->pose.pose.position;
@@ -270,15 +506,23 @@ private:
         current_orientation_ = message->pose.pose.orientation;
         const geometry_msgs::Vector3& linear = message->twist.linear;
         const geometry_msgs::Vector3& angular = message->twist.angular;
+        linear_velocity_ = linear;
+        angular_velocity_ = angular;
         linear_speed_ = std::sqrt(linear.x * linear.x + linear.y * linear.y + linear.z * linear.z);
         angular_speed_ = std::sqrt(angular.x * angular.x + angular.y * angular.y + angular.z * angular.z);
-        have_velocity_ = std::isfinite(linear_speed_) && std::isfinite(angular_speed_);
+        have_velocity_ = std::isfinite(linear.x) && std::isfinite(linear.y) && std::isfinite(linear.z) &&
+                         std::isfinite(angular.x) && std::isfinite(angular.y) && std::isfinite(angular.z);
+        nav_stamp_ = message->pose.header.stamp;
+        have_nav_stamp_ = true;
+        nav_received_at_ = ros::WallTime::now();
         navigation_status_ = message->status.status;
         have_navigation_ = true;
     }
 
     bool waitUntilStable() {
-        const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(kStableWaitTimeout);
+        const double max_wait = std::min(kStableWaitTimeout,
+                                         std::max(0.0, remainingMissionTime() - kFinishReserve));
+        const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(max_wait);
         ros::WallTime stable_since;
         bool tracking_stability = false;
         while (ros::ok() && !stop_requested_ && ros::WallTime::now() < deadline) {
@@ -315,6 +559,14 @@ private:
         return checkpoint_safe_;
     }
 
+    geometry_msgs::Quaternion checkpointRouteOrientation(
+        const CheckpointTarget& checkpoint) const {
+        return markerAimedQuaternion(
+            checkpoint.pose.pose.position, checkpoint.marker_position,
+            checkpoint.has_marker && sim_mode_ != "beginners",
+            checkpoint.pose.pose.orientation);
+    }
+
     double estimateRouteTime(const std::vector<CheckpointTarget>& route) {
         geometry_msgs::Point position;
         geometry_msgs::Quaternion orientation;
@@ -328,36 +580,29 @@ private:
         for (std::vector<CheckpointTarget>::const_iterator item = route.begin();
              item != route.end(); ++item) {
             total += legTime(position, orientation, item->pose.pose.position,
-                             item->pose.pose.orientation);
+                             checkpointRouteOrientation(*item));
             position = item->pose.pose.position;
-            orientation = item->pose.pose.orientation;
+            orientation = checkpointRouteOrientation(*item);
         }
         return total;
     }
 
-    double moveTimeoutForRoute(const std::vector<CheckpointTarget>& route) {
-        if (route.empty()) return 0.0;
-        const double estimated = estimateRouteTime(route);
-        const double move_budget = remainingMissionTime() - kFinishReserve -
-                                   route.size() * kCheckpointEventReserve;
-        if (move_budget <= 0.0) return 0.0;
-        if (!std::isfinite(estimated) || estimated <= 0.0) {
-            return std::min(kMoveTimeout, move_budget);
-        }
+    double moveTimeoutForPose(const geometry_msgs::Point& target_position,
+                              const geometry_msgs::Quaternion& target_orientation) {
+        const double max_affordable =
+            remainingMissionTime() - kFinishReserve - kCheckpointEventReserve;
+        if (max_affordable <= 2.0) return 0.0;
         geometry_msgs::Point position;
         geometry_msgs::Quaternion orientation;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            if (!have_navigation_) return std::min(kMoveTimeout, move_budget);
+            if (!have_navigation_) return std::min(kMoveTimeout, max_affordable);
             position = current_position_;
             orientation = current_orientation_;
         }
-        const double first_leg = legTime(position, orientation,
-                                         route.front().pose.pose.position,
-                                         route.front().pose.pose.orientation);
-        const double allocation = std::min(move_budget,
-            std::max(kMinMoveTimeout, move_budget * first_leg / estimated * kMoveTimeoutScale));
-        return std::min(kMoveTimeout, allocation);
+        const double leg_est = legTime(position, orientation, target_position, target_orientation);
+        const double allocation = std::max(kMinMoveTimeout, leg_est * kMoveTimeoutScale);
+        return std::min(kMoveTimeout, std::min(max_affordable, allocation));
     }
 
     CheckpointScoreEstimate estimateCheckpointScore(const CheckpointTarget& checkpoint) {
@@ -366,6 +611,7 @@ private:
         result.level = 0;
         result.best_level = 0;
         result.near_margins = false;
+        result.position_locked = false;
         geometry_msgs::Point position;
         geometry_msgs::Quaternion orientation;
         {
@@ -387,11 +633,7 @@ private:
         distance.level = bandLevel(distance.error, distance.bands);
         criteria.push_back(distance);
 
-        const char* sim_mode_env = std::getenv("SIM_MODE");
-        std::string sim_mode = sim_mode_env ? sim_mode_env : "regular";
-        std::transform(sim_mode.begin(), sim_mode.end(), sim_mode.begin(),
-                       [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
-        if (checkpoint.has_marker && sim_mode != "beginners") {
+        if (checkpoint.has_marker && sim_mode_ != "beginners") {
             const std::vector<double> view = unitVector(std::vector<double>{
                 checkpoint.marker_position.x - position.x,
                 checkpoint.marker_position.y - position.y,
@@ -425,8 +667,14 @@ private:
             const ScoreCriterion& criterion = criteria[i];
             result.level = criterion.level == 0 ? 0 :
                            (result.level == 0 ? 0 : std::min(result.level, criterion.level));
-            result.best_level = std::min(result.best_level, criterion.bands.front().second);
-            if (criterion.error > criterion.bands.back().first * 1.25) result.near_margins = false;
+            int criterion_max = 0;
+            for (std::size_t b = 0; b < criterion.bands.size(); ++b) {
+                criterion_max = std::max(criterion_max, criterion.bands[b].second);
+            }
+            result.best_level = std::min(result.best_level, criterion_max);
+            if (criterion.error > criterion.bands.back().first * kScoreRetryMarginFactor) {
+                result.near_margins = false;
+            }
             if (i) details << ", ";
             details << criterion.name << "=" << criterion.error << ":" << criterion.level;
         }
@@ -434,14 +682,45 @@ private:
             result.level = 0;
             result.best_level = 0;
             result.near_margins = false;
+        } else if (!distance.bands.empty() &&
+                   distance.level >= result.best_level &&
+                   distance.error <= distance.bands.front().first * kPositionLockMarginRatio) {
+            result.position_locked = true;
         }
         result.details = details.str();
         return result;
     }
 
+    void buildScoreCorrectionTarget(const CheckpointTarget& checkpoint,
+                                    const CheckpointScoreEstimate& estimate,
+                                    geometry_msgs::Point& target_position,
+                                    geometry_msgs::Quaternion& target_orientation) {
+        geometry_msgs::Point current_pos;
+        bool have_nav = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            current_pos = current_position_;
+            have_nav = have_navigation_;
+        }
+        target_position = checkpoint.pose.pose.position;
+        if (have_nav && checkpoint.has_marker && sim_mode_ != "beginners" &&
+            estimate.position_locked) {
+            target_position = current_pos;
+        }
+        if (sim_mode_ != "beginners") {
+            target_orientation = markerAimedQuaternion(
+                target_position, checkpoint.marker_position, checkpoint.has_marker,
+                checkpoint.pose.pose.orientation);
+        } else {
+            target_orientation = checkpoint.pose.pose.orientation;
+        }
+    }
+
     bool scoreRetryAffordable(const CheckpointTarget& checkpoint,
                               const std::vector<CheckpointTarget>& remaining_route,
-                              const CheckpointScoreEstimate& estimate) {
+                              const CheckpointScoreEstimate& estimate,
+                              geometry_msgs::Point& corr_pos,
+                              geometry_msgs::Quaternion& corr_ori) {
         if (!estimate.valid || estimate.level >= estimate.best_level || !estimate.near_margins) {
             return false;
         }
@@ -453,9 +732,9 @@ private:
             position = current_position_;
             orientation = current_orientation_;
         }
-        const double retry_time = std::min(15.0, std::max(kMinMoveTimeout,
-            legTime(position, orientation, checkpoint.pose.pose.position,
-                    checkpoint.pose.pose.orientation)));
+        buildScoreCorrectionTarget(checkpoint, estimate, corr_pos, corr_ori);
+        const double retry_time = std::max(kMinMoveTimeout,
+            legTime(position, orientation, corr_pos, corr_ori));
         const double reserve = kFinishReserve + kScoreRetrySlack +
             (remaining_route.size() + 1) * kCheckpointEventReserve +
             estimateRouteTime(remaining_route) * 1.15 + retry_time * kMoveTimeoutScale;
@@ -505,7 +784,7 @@ private:
                 return goalpoint_id >= 0 && item.id == goalpoint_id;
             });
         const bool has_goal = goal_it != checkpoints.end();
-        // Visit the goal only after all regular checkpoints.
+        // Reserve the configured gold goal as the final route point.
         std::vector<CheckpointTarget> remaining;
         for (std::vector<CheckpointTarget>::const_iterator item = checkpoints.begin();
              item != checkpoints.end(); ++item) {
@@ -515,7 +794,7 @@ private:
         route.reserve(checkpoints.size());
 
         if (remaining.empty()) {
-            // Nothing before the goal.
+            // No checkpoints remain.
         } else if (!have_navigation) {
             ROS_WARN("Navigation pose not ready; visiting checkpoints by ID");
             route = remaining;  // already sorted by ID
@@ -525,13 +804,15 @@ private:
             const std::size_t state_count = static_cast<std::size_t>(1) << count;
             const double infinity = std::numeric_limits<double>::infinity();
 
+            std::vector<geometry_msgs::Quaternion> route_orientation(count);
             std::vector<std::vector<double> > leg(count, std::vector<double>(count, 0.0));
             for (std::size_t a = 0; a < count; ++a) {
+                route_orientation[a] = checkpointRouteOrientation(remaining[a]);
                 for (std::size_t b = 0; b < count; ++b) {
                     leg[a][b] = legTime(remaining[a].pose.pose.position,
-                                        remaining[a].pose.pose.orientation,
+                                        route_orientation[a],
                                         remaining[b].pose.pose.position,
-                                        remaining[b].pose.pose.orientation);
+                                        checkpointRouteOrientation(remaining[b]));
                 }
             }
             std::vector<std::vector<double> > costs(
@@ -542,7 +823,7 @@ private:
                 costs[static_cast<std::size_t>(1) << index][index] =
                     legTime(position, orientation,
                             remaining[index].pose.pose.position,
-                            remaining[index].pose.pose.orientation);
+                            route_orientation[index]);
             }
             for (std::size_t mask = 1; mask < state_count; ++mask) {
                 for (std::size_t last = 0; last < count; ++last) {
@@ -567,10 +848,9 @@ private:
             for (std::size_t index = 0; index < count; ++index) {
                 double candidate = costs[full_mask][index];
                 if (has_goal) {
-                    candidate += legTime(remaining[index].pose.pose.position,
-                                         remaining[index].pose.pose.orientation,
-                                         goal_it->pose.pose.position,
-                                         goal_it->pose.pose.orientation);
+                    candidate += legTime(
+                        remaining[index].pose.pose.position, route_orientation[index],
+                        goal_it->pose.pose.position, checkpointRouteOrientation(*goal_it));
                 }
                 if (candidate < best_cost) {
                     best_cost = candidate;
@@ -591,15 +871,16 @@ private:
             for (std::vector<std::size_t>::const_reverse_iterator it = order.rbegin();
                  it != order.rend(); ++it) route.push_back(remaining[*it]);
         } else {
-            // Guard against unexpectedly large custom missions: nearest estimated-time leg,
-            // including camera/body rotation as well as translation.
+            // Nearest-neighbor seed followed by 2-opt refinement for large custom missions.
+            const geometry_msgs::Point start_pos = position;
+            const geometry_msgs::Quaternion start_ori = orientation;
             while (!remaining.empty()) {
                 std::size_t nearest_index = 0;
                 double nearest_leg_time = std::numeric_limits<double>::max();
                 for (std::size_t index = 0; index < remaining.size(); ++index) {
                     const double candidate = legTime(position, orientation,
                         remaining[index].pose.pose.position,
-                        remaining[index].pose.pose.orientation);
+                        checkpointRouteOrientation(remaining[index]));
                     if (candidate < nearest_leg_time) {
                         nearest_leg_time = candidate;
                         nearest_index = index;
@@ -607,15 +888,50 @@ private:
                 }
                 route.push_back(remaining[nearest_index]);
                 position = remaining[nearest_index].pose.pose.position;
-                orientation = remaining[nearest_index].pose.pose.orientation;
+                orientation = checkpointRouteOrientation(remaining[nearest_index]);
                 remaining.erase(remaining.begin() + nearest_index);
             }
+            const auto routeCost = [&](const std::vector<CheckpointTarget>& seq) -> double {
+                if (seq.empty()) return 0.0;
+                double total = legTime(start_pos, start_ori,
+                                       seq.front().pose.pose.position,
+                                       checkpointRouteOrientation(seq.front()));
+                for (std::size_t idx = 0; idx + 1 < seq.size(); ++idx) {
+                    total += legTime(seq[idx].pose.pose.position,
+                                     checkpointRouteOrientation(seq[idx]),
+                                     seq[idx + 1].pose.pose.position,
+                                     checkpointRouteOrientation(seq[idx + 1]));
+                }
+                if (has_goal) {
+                    total += legTime(seq.back().pose.pose.position,
+                                     checkpointRouteOrientation(seq.back()),
+                                     goal_it->pose.pose.position,
+                                     checkpointRouteOrientation(*goal_it));
+                }
+                return total;
+            };
+            double best_cost = routeCost(route);
+            bool improved = true;
+            while (improved && route.size() > 2) {
+                improved = false;
+                for (std::size_t i = 0; i + 1 < route.size(); ++i) {
+                    for (std::size_t j = i + 1; j < route.size(); ++j) {
+                        std::vector<CheckpointTarget> candidate = route;
+                        std::reverse(candidate.begin() + i, candidate.begin() + j + 1);
+                        const double candidate_cost = routeCost(candidate);
+                        if (candidate_cost + 1e-6 < best_cost) {
+                            route = candidate;
+                            best_cost = candidate_cost;
+                            improved = true;
+                        }
+                    }
+                }
+            }
         }
-        if (has_goal) {
-            route.push_back(*goal_it);
-        } else if (goalpoint_id >= 0) {
+        if (!has_goal && goalpoint_id >= 0) {
             ROS_WARN("Goal checkpoint %d is missing from the checkpoint list", goalpoint_id);
         }
+        if (has_goal) route.push_back(*goal_it);
         std::ostringstream route_ids;
         for (std::size_t index = 0; index < route.size(); ++index) {
             if (index) route_ids << ", ";
@@ -764,6 +1080,7 @@ private:
                 return false;
             }
         }
+        goalpoint_id_ = goalpoint_id;
         const std::vector<CheckpointTarget> parsed_targets = targets;
         targets = planShortRoute(parsed_targets, goalpoint_id);
         std::set<int> planned_ids;
@@ -794,7 +1111,314 @@ private:
         return true;
     }
 
-    bool moveToCheckpoint(const CheckpointTarget& checkpoint, double move_timeout) {
+    template <typename ClientType>
+    bool ensureClientIdle(const char* name, ClientType& client, double cancel_timeout) {
+        if (client.getState().isDone()) return true;
+        ROS_WARN("%s still has an active/pending goal; waiting before issuing next", name);
+        const double wait_limit = std::min(
+            cancel_timeout, std::max(0.0, remainingMissionTime() - kFinishReserve));
+        if (wait_limit > 0.0 && client.waitForResult(ros::Duration(wait_limit * 0.5))) {
+            return true;
+        }
+        client.cancelGoal();
+        if (wait_limit > 0.0 && client.waitForResult(ros::Duration(wait_limit))) {
+            return true;
+        }
+        ROS_ERROR("%s cancellation is still pending; cannot send overlapping goal", name);
+        return false;
+    }
+
+    void publishWrench(const std::array<double, 3>& force_body,
+                       const std::array<double, 3>& torque_body) {
+        geometry_msgs::WrenchStamped msg;
+        msg.header.stamp = ros::Time::now();
+        msg.header.frame_id = "body";
+        msg.wrench.force.x = force_body[0];
+        msg.wrench.force.y = force_body[1];
+        msg.wrench.force.z = force_body[2];
+        msg.wrench.torque.x = torque_body[0];
+        msg.wrench.torque.y = torque_body[1];
+        msg.wrench.torque.z = torque_body[2];
+        wrench_pub_.publish(msg);
+    }
+
+    void publishZeroWrench() {
+        publishWrench({{0.0, 0.0, 0.0}}, {{0.0, 0.0, 0.0}});
+    }
+
+    struct ZeroWrenchGuard {
+        UserTemplate* owner;
+        explicit ZeroWrenchGuard(UserTemplate* self) : owner(self) {}
+        ~ZeroWrenchGuard() { owner->publishZeroWrench(); }
+    };
+
+    bool ensureWrenchStandby() {
+        bool have_ctl = false;
+        int ctl_status = -1;
+        bool have_stamp = false;
+        ros::Time nav_stamp;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            have_ctl = have_ctl_status_;
+            ctl_status = ctl_status_;
+            have_stamp = have_nav_stamp_;
+            nav_stamp = nav_stamp_;
+        }
+        if (have_ctl && ctl_status == ib2_msgs::CtlStatusType::STAND_BY) {
+            return true;
+        }
+        const double server_timeout = std::min(2.0, std::max(0.0, remainingMissionTime() - kFinishReserve));
+        if (server_timeout <= 0.0 || !command_client_.waitForServer(ros::Duration(server_timeout))) {
+            return false;
+        }
+        if (!ensureClientIdle("/ctl/command", command_client_, kCancelTimeout)) {
+            return false;
+        }
+        ib2_msgs::CtlCommandGoal goal;
+        goal.target.header.stamp = have_stamp ? nav_stamp : ros::Time::now();
+        goal.target.header.frame_id = "iss_body";
+        goal.target.pose.orientation.w = 1.0;
+        goal.type.type = ib2_msgs::CtlStatusType::STAND_BY;
+        command_client_.sendGoal(goal);
+        if (!command_client_.waitForResult(ros::Duration(2.0))) {
+            command_client_.cancelGoal();
+            command_client_.waitForResult(ros::Duration(2.0));
+            return false;
+        }
+        const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(0.5);
+        while (ros::ok() && !stop_requested_ && ros::WallTime::now() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (have_ctl_status_ && ctl_status_ == ib2_msgs::CtlStatusType::STAND_BY) {
+                    ros::WallDuration(0.05).sleep();
+                    return true;
+                }
+            }
+            ros::WallDuration(0.02).sleep();
+        }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return !have_ctl_status_ || ctl_status_ == ib2_msgs::CtlStatusType::STAND_BY;
+    }
+
+    WrenchMoveResult moveToPoseWrench(int checkpoint_id,
+                                      const geometry_msgs::Point& target_position,
+                                      const geometry_msgs::Quaternion& aimed_orientation,
+                                      double timeout,
+                                      const CheckpointTarget* score_checkpoint) {
+        if (!ensureWrenchStandby()) {
+            ROS_WARN("Could not confirm ctl_only STAND_BY; falling back to /ctl/command");
+            return kWrenchFallback;
+        }
+        const geometry_msgs::Quaternion q_goal = normalizedQuaternion(aimed_orientation);
+        double pos_tol = kWrenchPosTol;
+        double att_tol_deg = kWrenchAttTolDeg;
+        if (score_checkpoint) {
+            if (!score_checkpoint->distance_bands.empty()) {
+                pos_tol = std::min(pos_tol, score_checkpoint->distance_bands.front().first * 0.50);
+            }
+            if (sim_mode_ != "beginners") {
+                if (!score_checkpoint->centering_bands.empty()) {
+                    att_tol_deg = std::min(att_tol_deg, score_checkpoint->centering_bands.front().first * 0.40);
+                }
+                if (!score_checkpoint->roll_bands.empty()) {
+                    att_tol_deg = std::min(att_tol_deg, score_checkpoint->roll_bands.front().first * 0.40);
+                }
+            }
+        }
+
+        ROS_INFO("Moving robot to checkpoint %d via simultaneous linear /ctl/wrench (timeout=%.1f s)",
+                 checkpoint_id, timeout);
+        const double pi = std::acos(-1.0);
+        const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(std::max(0.0, timeout));
+        ros::WallTime stable_since;
+        bool tracking_stability = false;
+        ZeroWrenchGuard guard(this);
+
+        while (ros::ok() && ros::WallTime::now() < deadline) {
+            bool stop_now = false;
+            bool have_ctl = false;
+            int ctl_status = -1;
+            bool have_nav = false;
+            bool have_vel = false;
+            double nav_age = 999.0;
+            geometry_msgs::Point pos;
+            geometry_msgs::Quaternion ori;
+            geometry_msgs::Vector3 vel;
+            geometry_msgs::Vector3 omega;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                stop_now = stop_requested_.load();
+                have_ctl = have_ctl_status_;
+                ctl_status = ctl_status_;
+                have_nav = have_navigation_;
+                have_vel = have_velocity_;
+                pos = current_position_;
+                ori = current_orientation_;
+                vel = linear_velocity_;
+                omega = angular_velocity_;
+                if (have_nav) {
+                    nav_age = (ros::WallTime::now() - nav_received_at_).toSec();
+                }
+            }
+
+            if (stop_now) return kWrenchFailed;
+            if (have_ctl && ctl_status != ib2_msgs::CtlStatusType::STAND_BY) {
+                ROS_WARN("ctl_only left STAND_BY (status=%d); stopping /ctl/wrench", ctl_status);
+                publishZeroWrench();
+                return kWrenchFailed;
+            }
+            if (!have_nav || !have_vel || nav_age > 1.0) {
+                publishZeroWrench();
+                ros::WallDuration(kWrenchControlDt).sleep();
+                continue;
+            }
+
+            const geometry_msgs::Quaternion q_m = normalizedQuaternion(ori);
+            geometry_msgs::Quaternion q_m_conj;
+            q_m_conj.x = -q_m.x;
+            q_m_conj.y = -q_m.y;
+            q_m_conj.z = -q_m.z;
+            q_m_conj.w = q_m.w;
+
+            // Linear position-velocity control law: v_ref = min(v_max, sqrt(2*a*d), k_v*d)
+            const double dx = target_position.x - pos.x;
+            const double dy = target_position.y - pos.y;
+            const double dz = target_position.z - pos.z;
+            const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            std::array<double, 3> v_ref{{0.0, 0.0, 0.0}};
+            if (dist > 1e-6) {
+                const std::array<double, 3> dir_world{{dx / dist, dy / dist, dz / dist}};
+                const std::array<double, 3> dir_body = rotateVector(dir_world, q_m_conj);
+                const double a_avail = (maxAxisForce(dir_body) * 0.85) / kBodyMass;
+                const double v_speed = std::min(
+                    kLinearMaxSpeed,
+                    std::min(std::sqrt(2.0 * a_avail * dist), kLinearVelocityGain * dist));
+                v_ref[0] = v_speed * dir_world[0];
+                v_ref[1] = v_speed * dir_world[1];
+                v_ref[2] = v_speed * dir_world[2];
+            }
+            const std::array<double, 3> f_world{{
+                kLinearAccelGain * (v_ref[0] - vel.x) * kBodyMass,
+                kLinearAccelGain * (v_ref[1] - vel.y) * kBodyMass,
+                kLinearAccelGain * (v_ref[2] - vel.z) * kBodyMass
+            }};
+            std::array<double, 3> f_body = rotateVector(f_world, q_m_conj);
+
+            // Simultaneous shortest-arc quaternion linear rate control law.
+            const double dot_q = quaternionDot(q_goal, q_m);
+            geometry_msgs::Quaternion q_target = q_goal;
+            if (dot_q < 0.0) {
+                q_target.x = -q_target.x;
+                q_target.y = -q_target.y;
+                q_target.z = -q_target.z;
+                q_target.w = -q_target.w;
+            }
+            geometry_msgs::Quaternion q_target_conj;
+            q_target_conj.x = -q_target.x;
+            q_target_conj.y = -q_target.y;
+            q_target_conj.z = -q_target.z;
+            q_target_conj.w = q_target.w;
+            geometry_msgs::Quaternion qe = multiplyQuaternions(q_target_conj, q_m);
+            if (qe.w < 0.0) {
+                qe.x = -qe.x;
+                qe.y = -qe.y;
+                qe.z = -qe.z;
+                qe.w = -qe.w;
+            }
+            const double sin_half = std::sqrt(qe.x * qe.x + qe.y * qe.y + qe.z * qe.z);
+            const double theta = 2.0 * std::atan2(sin_half, qe.w);
+            std::array<double, 3> wc{{0.0, 0.0, 0.0}};
+            if (sin_half > 1e-7) {
+                const std::array<double, 3> err_axis{{
+                    -qe.x / sin_half, -qe.y / sin_half, -qe.z / sin_half
+                }};
+                const double alpha_avail = (maxAxisTorque(err_axis) * 0.85) / kBodyInertia;
+                const double w_speed = std::min(
+                    kAngularMaxSpeed,
+                    std::min(std::sqrt(2.0 * alpha_avail * theta), kAngularRateGain * theta));
+                wc[0] = w_speed * err_axis[0];
+                wc[1] = w_speed * err_axis[1];
+                wc[2] = w_speed * err_axis[2];
+            }
+            const double t_scale = kAngularTorqueGain * kBodyInertia;
+            std::array<double, 3> t_body{{
+                t_scale * (wc[0] - omega.x),
+                t_scale * (wc[1] - omega.y),
+                t_scale * (wc[2] - omega.z)
+            }};
+
+            // Fan-safe proportional desaturation: reserve torque capacity, scale force
+            // so no fan exceeds kWrenchFanTotalLimit (< 0.06 N) and n_saturation never trips.
+            std::array<double, 8> fj_t = fanForces({{0.0, 0.0, 0.0}}, t_body);
+            const double max_fj_t = *std::max_element(fj_t.begin(), fj_t.end());
+            if (max_fj_t > kWrenchFanTorqueLimit) {
+                const double ratio_t = kWrenchFanTorqueLimit / max_fj_t;
+                for (int i = 0; i < 3; ++i) t_body[i] *= ratio_t;
+                for (int i = 0; i < 8; ++i) fj_t[i] *= ratio_t;
+            }
+            const std::array<double, 8> fj_tot = fanForces(f_body, t_body);
+            if (*std::max_element(fj_tot.begin(), fj_tot.end()) > kWrenchFanTotalLimit) {
+                const std::array<double, 8> fj_f = fanForces(f_body, {{0.0, 0.0, 0.0}});
+                double scale_f = 1.0;
+                for (int idx = 0; idx < 8; ++idx) {
+                    if (fj_f[idx] > 1e-9) {
+                        const double avail = std::max(0.002, kWrenchFanTotalLimit - fj_t[idx]);
+                        scale_f = std::min(scale_f, avail / fj_f[idx]);
+                    }
+                }
+                scale_f = std::max(0.0, scale_f);
+                for (int i = 0; i < 3; ++i) f_body[i] *= scale_f;
+            }
+
+            publishWrench(f_body, t_body);
+
+            const double ang_deg = theta * 180.0 / pi;
+            const double speed_lin = std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
+            const double speed_ang = std::sqrt(omega.x * omega.x + omega.y * omega.y + omega.z * omega.z);
+            const ros::WallTime now = ros::WallTime::now();
+            if (dist <= pos_tol && ang_deg <= att_tol_deg &&
+                speed_lin <= kWrenchVelTol && speed_ang <= kWrenchOmegaTol) {
+                if (!tracking_stability) {
+                    stable_since = now;
+                    tracking_stability = true;
+                } else if ((now - stable_since).toSec() >= kWrenchHoldTime) {
+                    return kWrenchSuccess;
+                }
+            } else {
+                tracking_stability = false;
+            }
+
+            ros::WallDuration(kWrenchControlDt).sleep();
+        }
+
+        ROS_ERROR("Linear wrench movement to checkpoint %d timed out", checkpoint_id);
+        return kWrenchFailed;
+    }
+
+    bool moveToPose(int checkpoint_id,
+                    const geometry_msgs::Point& target_position,
+                    const geometry_msgs::Quaternion& target_orientation,
+                    const geometry_msgs::Point& marker_position,
+                    bool has_marker,
+                    double move_timeout,
+                    const CheckpointTarget* score_checkpoint = nullptr) {
+        if (stop_requested_ || !commandSafe()) return false;
+        const geometry_msgs::Quaternion aimed_orientation =
+            (sim_mode_ != "beginners" && has_marker)
+                ? markerAimedQuaternion(target_position, marker_position, true, target_orientation)
+                : normalizedQuaternion(target_orientation);
+        const double bounded_timeout = std::min(kMoveTimeout,
+            std::min(move_timeout, remainingMissionTime() - kFinishReserve));
+        if (bounded_timeout <= 0.0) return false;
+
+        if (kUseWrenchControl) {
+            const WrenchMoveResult wrench_result = moveToPoseWrench(
+                checkpoint_id, target_position, aimed_orientation, bounded_timeout, score_checkpoint);
+            if (wrench_result != kWrenchFallback) {
+                return wrench_result == kWrenchSuccess;
+            }
+        }
+
         const double server_timeout = std::min(kCheckpointEventReserve,
                                                remainingMissionTime() - kFinishReserve);
         if (server_timeout <= 0.0 ||
@@ -802,14 +1426,24 @@ private:
             ROS_ERROR("Timed out waiting for /ctl/command");
             return false;
         }
+        if (!ensureClientIdle("/ctl/command", command_client_, kCancelTimeout)) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            command_safe_ = false;
+            return false;
+        }
+
         ib2_msgs::CtlCommandGoal goal;
-        goal.target = checkpoint.pose;
+        goal.target.header.stamp = ros::Time::now();
+        goal.target.header.frame_id = "iss_body";
+        goal.target.pose.position = target_position;
+        goal.target.pose.orientation = aimed_orientation;
         goal.type.type = ib2_msgs::CtlStatusType::MOVE_TO_ABSOLUTE_TARGET;
 
         // Shortest arc: q and -q are the same rotation; pick the sign closest to the
         // current orientation so the controller does not rotate the long way round.
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
+            if (stop_requested_) return false;
             if (have_navigation_ &&
                 quaternionDot(current_orientation_, goal.target.pose.orientation) < 0.0) {
                 goal.target.pose.orientation.x = -goal.target.pose.orientation.x;
@@ -821,15 +1455,24 @@ private:
             command_safe_ = false;
         }
 
+        const double action_timeout = std::min(kMoveTimeout,
+            std::min(move_timeout, remainingMissionTime() - kFinishReserve));
+        if (action_timeout <= 0.0) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            action_active_ = false;
+            command_safe_ = true;
+            return false;
+        }
+        ROS_INFO("Moving robot to checkpoint %d while aiming camera at marker (timeout=%.1f s)",
+                 checkpoint_id, action_timeout);
         command_client_.sendGoal(goal);
-        const double action_timeout = std::min(move_timeout,
-                                                remainingMissionTime() - kFinishReserve);
-        const bool finished = action_timeout > 0.0 &&
+        const bool finished = !stop_requested_ &&
             command_client_.waitForResult(ros::Duration(action_timeout));
         if (!finished) {
-            ROS_ERROR("Movement to checkpoint %d timed out", checkpoint.id);
+            ROS_ERROR("Movement to checkpoint %d timed out or was stopped", checkpoint_id);
             command_client_.cancelGoal();
-            const double cancel_timeout = std::min(2.0, remainingMissionTime() - kFinishReserve);
+            const double cancel_timeout = std::min(kCancelTimeout,
+                std::max(0.0, remainingMissionTime() - kFinishReserve));
             const bool cancelled = cancel_timeout > 0.0 &&
                 command_client_.waitForResult(ros::Duration(cancel_timeout));
             {
@@ -846,15 +1489,37 @@ private:
             command_safe_ = true;
         }
         const ib2_msgs::CtlCommandResultConstPtr result = command_client_.getResult();
-        return result && result->type == ib2_msgs::CtlCommandResult::TERMINATE_SUCCESS;
+        const bool success = result && result->type == ib2_msgs::CtlCommandResult::TERMINATE_SUCCESS;
+        if (!success) {
+            ROS_ERROR("Controller did not reach checkpoint %d successfully (result=%d)",
+                      checkpoint_id, result ? static_cast<int>(result->type) : -1);
+        }
+        return success;
+    }
+
+    bool moveToCheckpoint(const CheckpointTarget& checkpoint, double move_timeout) {
+        return moveToPose(checkpoint.id,
+                          checkpoint.pose.pose.position,
+                          checkpoint.pose.pose.orientation,
+                          checkpoint.marker_position,
+                          checkpoint.has_marker,
+                          move_timeout,
+                          &checkpoint);
     }
 
     bool notifyCheckpointPassed(int checkpoint_id) {
+        if (stop_requested_ || !checkpointSafe()) return false;
         const double server_timeout = std::min(kCheckpointEventReserve,
                                                remainingMissionTime() - kFinishReserve);
         if (server_timeout <= 0.0 ||
             !checkpoint_client_.waitForServer(ros::Duration(server_timeout))) {
             ROS_ERROR("Timed out waiting for /event/checkpoint_passed");
+            return false;
+        }
+        if (!ensureClientIdle("/event/checkpoint_passed", checkpoint_client_,
+                              kCheckpointCancelTimeout)) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            checkpoint_safe_ = false;
             return false;
         }
         krpc_ib2_msgs::CheckpointPassedGoal goal;
@@ -865,12 +1530,13 @@ private:
         }
         checkpoint_client_.sendGoal(goal);
         const double action_timeout = std::min(kCheckpointTimeout,
-            std::min(kCheckpointEventReserve, remainingMissionTime() - kFinishReserve));
+            std::max(0.0, remainingMissionTime() - kFinishReserve));
         if (action_timeout <= 0.0 ||
             !checkpoint_client_.waitForResult(ros::Duration(action_timeout))) {
             ROS_ERROR("Checkpoint evaluation timed out for ID %d", checkpoint_id);
             checkpoint_client_.cancelGoal();
-            const double cancel_timeout = std::min(2.0, remainingMissionTime() - kFinishReserve);
+            const double cancel_timeout = std::min(kCheckpointCancelTimeout,
+                std::max(0.0, remainingMissionTime() - kFinishReserve));
             const bool cancelled = cancel_timeout > 0.0 &&
                 checkpoint_client_.waitForResult(ros::Duration(cancel_timeout));
             {
@@ -910,100 +1576,191 @@ private:
         if (!notifyMissionStart()) return;
         std::vector<CheckpointTarget> targets;
         if (!getCheckpointTargets(targets)) return;
-        ROS_INFO("Route estimate=%.1f s model=%.3f m/s %.3f rad/s settle=%.1f s; "
-                 "move scale=%.2f timeout=[%.1f, %.1f] s; retries move=%d score=%d slack=%.1f s; "
+        ROS_INFO("Route estimate=%.1f s wrench=%s v_max=%.2f w_max=%.2f "
+                 "trans_a=%.3f rot_a=%.3f settle=%.1f s; move scale=%.2f timeout=[%.1f, %.1f] s "
+                 "cancel=%.1f s; retries move=%d score=%d slack=%.1f s margin=%.2f; "
                  "event reserve=%.1f s finish reserve=%.1f s; settle thresholds=%.3f m/s %.3f rad/s "
                  "hold=%.2f s wait=%.2f s",
-                 estimateRouteTime(targets), kLinearSpeed, kAngularSpeed, kSettleTime,
-                 kMoveTimeoutScale, kMinMoveTimeout, kMoveTimeout,
-                 kMaxMoveRetries, kMaxScoreCorrections, kScoreRetrySlack,
+                 estimateRouteTime(targets), kUseWrenchControl ? "true" : "false",
+                 kLinearMaxSpeed, kAngularMaxSpeed,
+                 kTransAccelEff, kRotAccelEff, kSettleTime,
+                 kMoveTimeoutScale, kMinMoveTimeout, kMoveTimeout, kCancelTimeout,
+                 kMaxMoveRetries, kMaxScoreCorrections, kScoreRetrySlack, kScoreRetryMarginFactor,
                  kCheckpointEventReserve, kFinishReserve,
                  kStableLinearSpeed, kStableAngularSpeed, kStableHoldTime, kStableWaitTimeout);
 
+        std::vector<CheckpointTarget> pending = targets;
+        std::set<int> evaluated;
         std::vector<int> failed;
-        for (std::size_t index = 0; index < targets.size() && ros::ok() && !stop_requested_; ++index) {
-            const CheckpointTarget& target = targets[index];
+        const auto appendPendingFailed = [&](const std::vector<CheckpointTarget>& rest) {
+            for (std::size_t i = 0; i < rest.size(); ++i) {
+                if (std::find(failed.begin(), failed.end(), rest[i].id) == failed.end()) {
+                    failed.push_back(rest[i].id);
+                }
+            }
+        };
+
+        while (!pending.empty() && ros::ok() && !stop_requested_) {
             if (remainingMissionTime() <= kFinishReserve) {
                 ROS_ERROR("Out of time; skipping remaining checkpoints");
-                for (std::size_t rest = index; rest < targets.size(); ++rest) failed.push_back(targets[rest].id);
+                appendPendingFailed(pending);
                 break;
             }
+
+            if (pending.size() >= 2 && goalpoint_id_ >= 0 && pending.back().id == goalpoint_id_) {
+                const CheckpointTarget goal_candidate = pending.back();
+                geometry_msgs::Point curr_pos;
+                geometry_msgs::Quaternion curr_ori;
+                bool have_nav = false;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    curr_pos = current_position_;
+                    curr_ori = current_orientation_;
+                    have_nav = have_navigation_;
+                }
+                if (have_nav) {
+                    const double avail = remainingMissionTime() - kFinishReserve - kCheckpointEventReserve;
+                    const double t_next = legTime(curr_pos, curr_ori,
+                                                  pending.front().pose.pose.position,
+                                                  checkpointRouteOrientation(pending.front()));
+                    const double t_next_to_goal = legTime(pending.front().pose.pose.position,
+                                                          checkpointRouteOrientation(pending.front()),
+                                                          goal_candidate.pose.pose.position,
+                                                          checkpointRouteOrientation(goal_candidate));
+                    const double t_direct_goal = legTime(curr_pos, curr_ori,
+                                                         goal_candidate.pose.pose.position,
+                                                         checkpointRouteOrientation(goal_candidate));
+                    if (avail < t_next + t_next_to_goal * 0.85 + kCheckpointEventReserve &&
+                        t_direct_goal <= avail * 1.15 &&
+                        t_direct_goal < t_next + t_next_to_goal * 0.85) {
+                        std::ostringstream skipped;
+                        for (std::size_t i = 0; i + 1 < pending.size(); ++i) {
+                            if (i) skipped << ", ";
+                            skipped << pending[i].id;
+                            if (std::find(failed.begin(), failed.end(), pending[i].id) == failed.end()) {
+                                failed.push_back(pending[i].id);
+                            }
+                        }
+                        ROS_WARN("Time budget tight (%.1f s avail); skipping intermediate [%s] to reach final checkpoint %d",
+                                 avail, skipped.str().c_str(), goal_candidate.id);
+                        pending.assign(1, goal_candidate);
+                    }
+                }
+            }
+
+            const CheckpointTarget target = pending.front();
+            const std::vector<CheckpointTarget> remaining_after(pending.begin() + 1, pending.end());
             ROS_INFO("Processing checkpoint %d", target.id);
 
-            const std::vector<CheckpointTarget> route_remaining(targets.begin() + index, targets.end());
-            const double move_timeout = moveTimeoutForRoute(route_remaining);
+            const double move_timeout = moveTimeoutForPose(
+                target.pose.pose.position, checkpointRouteOrientation(target));
             if (move_timeout <= 0.0) {
                 ROS_ERROR("No movement budget remains for checkpoint %d", target.id);
-                for (std::size_t rest = index; rest < targets.size(); ++rest) failed.push_back(targets[rest].id);
+                appendPendingFailed(pending);
                 break;
             }
 
+            pending.erase(pending.begin());
             const ros::WallTime leg_start = ros::WallTime::now();
             bool movement_ok = moveToCheckpoint(target, move_timeout);
             ROS_INFO("Leg to %d took %.1f s (ok=%s, timeout=%.1f)", target.id,
                      (ros::WallTime::now() - leg_start).toSec(), movement_ok ? "true" : "false",
                      move_timeout);
+
+            CheckpointScoreEstimate estimate;
+            estimate.valid = false;
             if (!movement_ok) {
                 ROS_WARN("First movement attempt failed for checkpoint %d", target.id);
-                const std::vector<CheckpointTarget> next_route(targets.begin() + index + 1,
-                                                               targets.end());
-                const double reserve = kFinishReserve + kScoreRetrySlack +
-                    route_remaining.size() * kCheckpointEventReserve +
-                    estimateRouteTime(next_route) * 1.15;
-                if (kMaxMoveRetries > 0 && commandSafe() &&
-                    remainingMissionTime() > reserve + kMinMoveTimeout) {
-                    geometry_msgs::Point current_position;
-                    geometry_msgs::Quaternion current_orientation;
-                    {
-                        std::lock_guard<std::mutex> lock(state_mutex_);
-                        current_position = current_position_;
-                        current_orientation = current_orientation_;
-                    }
-                    const double retry_estimate = legTime(current_position, current_orientation,
-                        target.pose.pose.position, target.pose.pose.orientation);
-                    const double retry_budget = remainingMissionTime() - reserve;
-                    const double retry_timeout = std::min(kMoveTimeout,
-                        std::min(retry_budget, std::max(kMinMoveTimeout,
-                            retry_estimate * kMoveTimeoutScale)));
-                    movement_ok = moveToCheckpoint(target, retry_timeout);
-                }
-                if (!movement_ok) {
-                    ROS_ERROR("Could not reach checkpoint %d; continuing route", target.id);
+                if (!commandSafe()) {
                     failed.push_back(target.id);
-                    if (!commandSafe()) {
-                        for (std::size_t rest = index + 1; rest < targets.size(); ++rest) failed.push_back(targets[rest].id);
-                        break;
+                    appendPendingFailed(pending);
+                    break;
+                }
+                waitUntilStable();
+                estimate = estimateCheckpointScore(target);
+                const bool already_top_band = estimate.valid && estimate.level >= estimate.best_level;
+                if (!already_top_band) {
+                    const double reserve = kFinishReserve + kScoreRetrySlack +
+                        (remaining_after.size() + 1) * kCheckpointEventReserve +
+                        estimateRouteTime(remaining_after) * 1.10;
+                    if (kMaxMoveRetries > 0 &&
+                        remainingMissionTime() > reserve + kMinMoveTimeout) {
+                        geometry_msgs::Point current_position;
+                        geometry_msgs::Quaternion current_orientation;
+                        bool have_nav = false;
+                        {
+                            std::lock_guard<std::mutex> lock(state_mutex_);
+                            current_position = current_position_;
+                            current_orientation = current_orientation_;
+                            have_nav = have_navigation_;
+                        }
+                        const double retry_estimate = have_nav
+                            ? legTime(current_position, current_orientation,
+                                      target.pose.pose.position,
+                                      checkpointRouteOrientation(target))
+                            : kMinMoveTimeout;
+                        const double retry_budget = remainingMissionTime() - reserve;
+                        const double retry_timeout = std::min(kMoveTimeout,
+                            std::min(retry_budget, std::max(kMinMoveTimeout,
+                                retry_estimate * kMoveTimeoutScale)));
+                        const ros::WallTime retry_start = ros::WallTime::now();
+                        movement_ok = moveToCheckpoint(target, retry_timeout);
+                        ROS_INFO("Retry leg to %d took %.1f s (ok=%s, timeout=%.1f)", target.id,
+                                 (ros::WallTime::now() - retry_start).toSec(),
+                                 movement_ok ? "true" : "false", retry_timeout);
+                        if (!commandSafe()) {
+                            failed.push_back(target.id);
+                            appendPendingFailed(pending);
+                            break;
+                        }
+                    }
+                }
+
+                waitUntilStable();
+                estimate = estimateCheckpointScore(target);
+                if (!movement_ok && (!estimate.valid || estimate.level == 0)) {
+                    ROS_ERROR("Could not reach checkpoint %d; skipping safely", target.id);
+                    failed.push_back(target.id);
+                    if (pending.size() > 1) {
+                        int replan_goal_id = -1;
+                        if (goalpoint_id_ >= 0) {
+                            for (std::size_t i = 0; i < pending.size(); ++i) {
+                                if (pending[i].id == goalpoint_id_) {
+                                    replan_goal_id = goalpoint_id_;
+                                    break;
+                                }
+                            }
+                        }
+                        pending = planShortRoute(pending, replan_goal_id);
                     }
                     continue;
                 }
+                if (!movement_ok && estimate.valid && estimate.level > 0) {
+                    ROS_WARN("Checkpoint %d move ended incomplete, but pose is already in scoring band level=%d/%d",
+                             target.id, estimate.level, estimate.best_level);
+                }
+            } else {
+                waitUntilStable();
+                estimate = estimateCheckpointScore(target);
             }
 
-            waitUntilStable();
-            CheckpointScoreEstimate estimate = estimateCheckpointScore(target);
             if (estimate.valid) {
                 ROS_INFO("Checkpoint %d estimated level=%d/%d criteria={%s}", target.id,
                          estimate.level, estimate.best_level, estimate.details.c_str());
             }
 
             int score_retry_used = 0;
-            const std::vector<CheckpointTarget> next_route(targets.begin() + index + 1,
-                                                           targets.end());
+            geometry_msgs::Point corr_pos;
+            geometry_msgs::Quaternion corr_ori;
             if (score_retry_used < kMaxScoreCorrections &&
-                scoreRetryAffordable(target, next_route, estimate)) {
-                geometry_msgs::Point current_position;
-                geometry_msgs::Quaternion current_orientation;
-                {
-                    std::lock_guard<std::mutex> lock(state_mutex_);
-                    current_position = current_position_;
-                    current_orientation = current_orientation_;
-                }
-                const double retry_estimate = legTime(current_position, current_orientation,
-                    target.pose.pose.position, target.pose.pose.orientation);
-                const double correction_timeout = std::min(kMoveTimeout,
-                    std::max(kMinMoveTimeout, std::min(15.0, retry_estimate) * kMoveTimeoutScale));
+                scoreRetryAffordable(target, remaining_after, estimate, corr_pos, corr_ori)) {
+                const double correction_timeout = moveTimeoutForPose(corr_pos, corr_ori);
                 if (correction_timeout > 0.0) {
-                    ROS_INFO("Score correction for checkpoint %d: repeating combined pose move", target.id);
-                    if (moveToCheckpoint(target, correction_timeout)) {
+                    ROS_INFO("Score correction for checkpoint %d: micro-adjusting toward marker (timeout=%.1f s)",
+                             target.id, correction_timeout);
+                    if (moveToPose(target.id, corr_pos, corr_ori,
+                                   target.marker_position, target.has_marker,
+                                   correction_timeout, &target)) {
                         ++score_retry_used;
                         waitUntilStable();
                         estimate = estimateCheckpointScore(target);
@@ -1015,7 +1772,7 @@ private:
                     } else if (!commandSafe()) {
                         ROS_ERROR("Score-correction move is still pending; stopping route attempts");
                         failed.push_back(target.id);
-                        for (std::size_t rest = index + 1; rest < targets.size(); ++rest) failed.push_back(targets[rest].id);
+                        appendPendingFailed(pending);
                         break;
                     } else {
                         waitUntilStable();
@@ -1024,12 +1781,14 @@ private:
                 }
             }
 
-            if (!notifyCheckpointPassed(target.id)) {
-                ROS_ERROR("Checkpoint %d event could not be completed", target.id);
-                failed.push_back(target.id);
-                if (!checkpointSafe()) {
-                    for (std::size_t rest = index + 1; rest < targets.size(); ++rest) failed.push_back(targets[rest].id);
-                    break;
+            if (evaluated.insert(target.id).second) {
+                if (!notifyCheckpointPassed(target.id)) {
+                    ROS_ERROR("Checkpoint %d event could not be completed", target.id);
+                    failed.push_back(target.id);
+                    if (!checkpointSafe()) {
+                        appendPendingFailed(pending);
+                        break;
+                    }
                 }
             }
         }
@@ -1050,6 +1809,7 @@ private:
                         platform_msgs::StopProcessingUserNode::Response& response) {
         (void)request;
         stop_requested_ = true;
+        publishZeroWrench();
         bool action_active = false;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);

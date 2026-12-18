@@ -10,8 +10,8 @@ import time
 
 import actionlib
 import rospy
-from geometry_msgs.msg import PoseStamped
-from ib2_msgs.msg import CtlCommandAction, CtlCommandGoal, CtlCommandResult, CtlStatusType
+from geometry_msgs.msg import PoseStamped, WrenchStamped
+from ib2_msgs.msg import CtlCommandAction, CtlCommandGoal, CtlCommandResult, CtlStatus, CtlStatusType
 from ib2_msgs.msg import Navigation, NavigationStatus
 from platform_msgs.msg import UserLogic
 from platform_msgs.srv import StopProcessingUserNode, StopProcessingUserNodeResponse
@@ -22,22 +22,74 @@ from krpc_ib2_msgs.srv import CheckPoints, MissionFinished, MissionStart
 class UserTemplate:
     """ROS node that starts, performs, and reports the mission flow."""
 
+    USE_WRENCH_CONTROL = True
+    BODY_MASS = 3.216
+    BODY_INERTIA = 0.0136
+    FAN_MAX_THRUST = 0.06
+    WRENCH_FAN_TOTAL_LIMIT = 0.056
+    WRENCH_FAN_TORQUE_LIMIT = 0.026
+    WRENCH_CONTROL_DT = 0.04
+    LINEAR_MAX_SPEED = 0.28
+    LINEAR_VELOCITY_GAIN = 1.05
+    LINEAR_ACCEL_GAIN = 1.80
+    ANGULAR_MAX_SPEED = 0.35
+    ANGULAR_RATE_GAIN = 1.00
+    ANGULAR_TORQUE_GAIN = 2.80
+    WRENCH_POS_TOL = 0.05
+    WRENCH_ATT_TOL_DEG = 3.5
+    WRENCH_VEL_TOL = 0.015
+    WRENCH_OMEGA_TOL = 0.035
+    WRENCH_HOLD_TIME = 0.20
+
+    # 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
+    FAN_WP = (
+        (0.0, 0.0, 0.0, 0.0, 0.0, 7.3257),
+        (0.0, 0.6027, 0.0, 19.8198, 0.0, 0.0),
+        (0.0, 0.6027, 0.4911, 0.0, 13.1935, 0.0),
+        (0.0, 0.0, 0.4911, 19.8198, 13.1935, 7.3257),
+        (0.3315, 0.0, 0.4911, 19.8198, 0.0, 0.0),
+        (0.3315, 0.0, 0.0, 0.0, 13.1935, 0.0),
+        (0.3315, 0.6027, 0.0, 19.8198, 13.1935, 7.3257),
+        (0.3315, 0.6027, 0.4911, 0.0, 0.0, 7.3257),
+    )
+    FAN_WM = (
+        (0.3315, 0.6027, 0.4911, 19.8198, 13.1935, 0.0),
+        (0.3315, 0.0, 0.4911, 0.0, 13.1935, 7.3257),
+        (0.3315, 0.0, 0.0, 19.8198, 0.0, 7.3257),
+        (0.3315, 0.6027, 0.0, 0.0, 0.0, 0.0),
+        (0.0, 0.6027, 0.0, 0.0, 13.1935, 7.3257),
+        (0.0, 0.6027, 0.4911, 19.8198, 0.0, 7.3257),
+        (0.0, 0.0, 0.4911, 0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0, 19.8198, 13.1935, 0.0),
+    )
+
     MISSION_LIMIT = 300.0
-    MOVE_TIMEOUT = 60.0
+    MOVE_TIMEOUT = 65.0
     CHECKPOINT_TIMEOUT = 6.0
+    CANCEL_TIMEOUT = 10.0
+    CHECKPOINT_CANCEL_TIMEOUT = 4.0
     FINISH_RESERVE = 8.0
     CHECKPOINT_EVENT_RESERVE = 2.0
-    MOVE_TIMEOUT_SCALE = 1.25
-    MIN_MOVE_TIMEOUT = 3.0
+    MOVE_TIMEOUT_SCALE = 1.35
+    MIN_MOVE_TIMEOUT = 10.0
     MAX_MOVE_RETRIES = 1
     MAX_SCORE_CORRECTIONS = 1
     SCORE_RETRY_SLACK = 3.0
+    SCORE_RETRY_MARGIN_FACTOR = 1.25
+    POSITION_LOCK_MARGIN_RATIO = 0.85
     NAVIGATION_STARTUP_TIMEOUT = 15.0
-    ROUTE_LINEAR_SPEED = 0.05
-    ROUTE_ANGULAR_SPEED = 0.2
-    ROUTE_SETTLE_TIME = 2.0
-    STABLE_LINEAR_SPEED = 0.01
-    STABLE_ANGULAR_SPEED = 0.025
+    EXACT_ROUTE_LIMIT = 14
+    TRANS_SKIP_THRESHOLD = 0.03
+    TRANS_ACCEL_EFF = 0.013
+    TRANS_CRUISE_DIST = 1.5
+    TRANS_CRUISE_SPEED = 0.22
+    ROT_SKIP_THRESHOLD = 0.02
+    ROT_ACCEL_EFF = 0.12
+    ROT_CRUISE_ANGLE = 1.0
+    ROT_CRUISE_SPEED = 0.32
+    ROUTE_SETTLE_TIME = 2.6
+    STABLE_LINEAR_SPEED = 0.015
+    STABLE_ANGULAR_SPEED = 0.035
     STABLE_HOLD_TIME = 0.2
     STABLE_WAIT_TIMEOUT = 0.75
     READY_NAVIGATION_STATES = (
@@ -64,12 +116,22 @@ class UserTemplate:
         self._checkpoint_safe = True
         self._stop_requested = False
         self._mission_started_at = None
+        self._goalpoint_id = None
         self._sim_mode = os.getenv('SIM_MODE', 'regular').strip().lower()
         self._current_position = None
         self._current_orientation = None
+        self._linear_velocity = None
+        self._angular_velocity = None
         self._linear_speed = None
         self._angular_speed = None
+        self._nav_stamp = None
+        self._nav_monotonic = None
         self._navigation_status = NavigationStatus.NAV_OFF
+        self._ctl_status = None
+        self._wrench_publisher = rospy.Publisher(
+            '/ctl/wrench', WrenchStamped, queue_size=1)
+        self._ctl_status_subscriber = rospy.Subscriber(
+            '/ctl/status', CtlStatus, self._callback_ctl_status)
         self._navigation_subscriber = rospy.Subscriber(
             '/sensor_fusion/navigation', Navigation, self._callback_navigation)
 
@@ -211,18 +273,25 @@ class UserTemplate:
         goalpoint_id = payload.get('goalpoint_id')
         if goalpoint_id is not None:
             goalpoint_id = int(goalpoint_id)
+        self._goalpoint_id = goalpoint_id
         route = self._plan_short_route(targets, goalpoint_id)
         expected_ids = sorted(ids)
         route_ids = [item['checkpoint_id'] for item in route]
         if sorted(route_ids) != expected_ids or len(route_ids) != len(set(route_ids)):
             rospy.logerr('Route planner returned an incomplete route; falling back to checkpoint ID order')
-            route = sorted(targets, key=lambda target: target['checkpoint_id'])
+            route = sorted(
+                (item for item in targets if item['checkpoint_id'] != goalpoint_id),
+                key=lambda target: target['checkpoint_id'])
             if goalpoint_id is not None:
-                route = [item for item in route if item['checkpoint_id'] != goalpoint_id] + [
-                    item for item in route if item['checkpoint_id'] == goalpoint_id]
+                route.extend(item for item in targets
+                             if item['checkpoint_id'] == goalpoint_id)
         rospy.loginfo('Checkpoint route contains all %d points: %s', len(route),
                       [item['checkpoint_id'] for item in route])
         return route
+
+    def _callback_ctl_status(self, message):
+        with self._state_lock:
+            self._ctl_status = message.type.type
 
     def _callback_navigation(self, message):
         position = message.pose.pose.position
@@ -236,8 +305,12 @@ class UserTemplate:
                 orientation.x, orientation.y, orientation.z, orientation.w)
             linear = message.twist.linear
             angular = message.twist.angular
+            self._linear_velocity = (linear.x, linear.y, linear.z)
+            self._angular_velocity = (angular.x, angular.y, angular.z)
             self._linear_speed = math.sqrt(linear.x ** 2 + linear.y ** 2 + linear.z ** 2)
             self._angular_speed = math.sqrt(angular.x ** 2 + angular.y ** 2 + angular.z ** 2)
+            self._nav_stamp = message.pose.header.stamp
+            self._nav_monotonic = time.monotonic()
             self._navigation_status = message.status.status
 
     @staticmethod
@@ -270,12 +343,76 @@ class UserTemplate:
         return math.degrees(math.acos(dot))
 
     @staticmethod
+    def _quaternion_multiply(left, right):
+        x1, y1, z1, w1 = left
+        x2, y2, z2, w2 = right
+        return [
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        ]
+
+    @classmethod
+    def _quaternion_from_vectors(cls, source, target):
+        src = cls._unit_vector(source)
+        dst = cls._unit_vector(target)
+        dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(src, dst))))
+        if dot > 0.999999:
+            return [0.0, 0.0, 0.0, 1.0]
+        if dot < -0.999999:
+            ortho = [0.0, 1.0, 0.0] if abs(src[0]) > 0.9 else [1.0, 0.0, 0.0]
+            axis = cls._unit_vector([
+                src[1] * ortho[2] - src[2] * ortho[1],
+                src[2] * ortho[0] - src[0] * ortho[2],
+                src[0] * ortho[1] - src[1] * ortho[0],
+            ])
+            return [axis[0], axis[1], axis[2], 0.0]
+        cross = [
+            src[1] * dst[2] - src[2] * dst[1],
+            src[2] * dst[0] - src[0] * dst[2],
+            src[0] * dst[1] - src[1] * dst[0],
+        ]
+        return cls._normalize_quaternion([cross[0], cross[1], cross[2], 1.0 + dot])
+
+    @staticmethod
     def _twist_angle_deg(quaternion, axis):
         x, y, z, w = quaternion
         if w < 0.0:
             x, y, z, w = -x, -y, -z, -w
         projection = x * axis[0] + y * axis[1] + z * axis[2]
         return math.degrees(2.0 * math.atan2(projection, w))
+
+    @classmethod
+    def _marker_aimed_quaternion(cls, position, marker_position, reference_quaternion):
+        """Aim body +X toward marker_position while matching reference roll."""
+        ref_q = cls._normalize_quaternion(reference_quaternion)
+        if marker_position is None:
+            return ref_q
+        view_axis = cls._unit_vector([
+            marker_position[axis] - position[axis] for axis in range(3)
+        ])
+        if sum(value * value for value in view_axis) < 1e-12:
+            return ref_q
+        ref_forward = cls._unit_vector(cls._rotate_vector([1.0, 0.0, 0.0], ref_q))
+        aligned = cls._normalize_quaternion(
+            cls._quaternion_multiply(cls._quaternion_from_vectors(ref_forward, view_axis), ref_q)
+        )
+        target_twist = cls._twist_angle_deg(ref_q, view_axis)
+        for _ in range(4):
+            roll_delta = (target_twist - cls._twist_angle_deg(aligned, view_axis) + 180.0) % 360.0 - 180.0
+            if abs(roll_delta) < 1e-5:
+                break
+            half = math.radians(roll_delta) * 0.5
+            sin_half = math.sin(half)
+            q_roll = [
+                view_axis[0] * sin_half,
+                view_axis[1] * sin_half,
+                view_axis[2] * sin_half,
+                math.cos(half),
+            ]
+            aligned = cls._normalize_quaternion(cls._quaternion_multiply(q_roll, aligned))
+        return aligned
 
     @staticmethod
     def _band_level(value, bands):
@@ -313,7 +450,7 @@ class UserTemplate:
         if not measured:
             return None
         levels = [item[3] for item in measured]
-        best_level = min(item[2][0][1] for item in measured)
+        best_level = min(max(level for _, level in item[2]) for item in measured)
         return {
             'level': 0 if any(level == 0 for level in levels) else min(levels),
             'best_level': best_level,
@@ -321,14 +458,55 @@ class UserTemplate:
                          for name, value, bands, level in measured},
         }
 
-    def _leg_time(self, left_position, left_orientation, checkpoint):
+    @classmethod
+    def _pose_leg_time(cls, left_position, left_orientation, right_position, right_orientation):
         distance = math.sqrt(sum(
-            (left_position[axis] - checkpoint['position'][axis]) ** 2 for axis in range(3)))
-        dot = abs(sum(left_orientation[index] * checkpoint['quaternion'][index]
+            (left_position[axis] - right_position[axis]) ** 2 for axis in range(3)))
+        dot = abs(sum(left_orientation[index] * right_orientation[index]
                       for index in range(4)))
         angle = 2.0 * math.acos(min(1.0, dot))
-        return max(distance / self.ROUTE_LINEAR_SPEED,
-                   angle / self.ROUTE_ANGULAR_SPEED) + self.ROUTE_SETTLE_TIME
+        if cls.USE_WRENCH_CONTROL:
+            if distance <= cls.TRANS_SKIP_THRESHOLD:
+                trans_time = 0.0
+            elif distance <= cls.TRANS_CRUISE_DIST:
+                trans_time = 2.0 * math.sqrt(distance / cls.TRANS_ACCEL_EFF)
+            else:
+                trans_time = (
+                    2.0 * math.sqrt(cls.TRANS_CRUISE_DIST / cls.TRANS_ACCEL_EFF) +
+                    (distance - cls.TRANS_CRUISE_DIST) / cls.TRANS_CRUISE_SPEED
+                )
+            if angle <= cls.ROT_SKIP_THRESHOLD:
+                rot_time = 0.0
+            elif angle <= cls.ROT_CRUISE_ANGLE:
+                rot_time = 2.0 * math.sqrt(angle / cls.ROT_ACCEL_EFF)
+            else:
+                rot_time = (
+                    2.0 * math.sqrt(cls.ROT_CRUISE_ANGLE / cls.ROT_ACCEL_EFF) +
+                    (angle - cls.ROT_CRUISE_ANGLE) / cls.ROT_CRUISE_SPEED
+                )
+            return max(trans_time, rot_time) + cls.ROUTE_SETTLE_TIME
+        if distance <= cls.TRANS_SKIP_THRESHOLD:
+            trans_time = 0.0
+        else:
+            trans_time = 4.0 + distance * 13.0
+        if angle <= cls.ROT_SKIP_THRESHOLD:
+            rot_time = 0.0
+        else:
+            rot_time = 4.2 * angle
+        return max(trans_time, rot_time) + 3.5
+
+    def _leg_time(self, left_position, left_orientation, checkpoint):
+        target_orientation = self._checkpoint_route_orientation(checkpoint)
+        return self._pose_leg_time(
+            left_position, left_orientation,
+            checkpoint['position'], target_orientation,
+        )
+
+    def _checkpoint_route_orientation(self, checkpoint):
+        if checkpoint['marker_position'] is not None and self._sim_mode != 'beginners':
+            return self._marker_aimed_quaternion(
+                checkpoint['position'], checkpoint['marker_position'], checkpoint['quaternion'])
+        return checkpoint['quaternion']
 
     def _estimate_route_time(self, checkpoints):
         with self._state_lock:
@@ -341,53 +519,74 @@ class UserTemplate:
         for checkpoint in checkpoints:
             total += self._leg_time(position, orientation, checkpoint)
             position = checkpoint['position']
-            orientation = checkpoint['quaternion']
+            orientation = self._checkpoint_route_orientation(checkpoint)
         return total
 
-    def _move_timeout_for_route(self, route):
-        if not route:
-            return 0.0
-        estimated = self._estimate_route_time(route)
-        event_reserve = len(route) * self.CHECKPOINT_EVENT_RESERVE
-        move_budget = self._remaining_time() - self.FINISH_RESERVE - event_reserve
-        if move_budget <= 0.0:
+    def _move_timeout_for_pose(self, target_position, target_orientation):
+        max_affordable = (
+            self._remaining_time() - self.FINISH_RESERVE - self.CHECKPOINT_EVENT_RESERVE
+        )
+        if max_affordable <= 2.0:
             return 0.0
         with self._state_lock:
             position = self._current_position
             orientation = self._current_orientation
-        if position is None or not math.isfinite(estimated) or estimated <= 0.0:
-            return min(self.MOVE_TIMEOUT, move_budget)
+        if position is None:
+            return min(self.MOVE_TIMEOUT, max_affordable)
         orientation = orientation or [0.0, 0.0, 0.0, 1.0]
-        first_leg = self._leg_time(position, orientation, route[0])
-        allocation = move_budget * first_leg / estimated * self.MOVE_TIMEOUT_SCALE
-        allocation = min(move_budget, max(self.MIN_MOVE_TIMEOUT, allocation))
-        return min(self.MOVE_TIMEOUT, allocation)
+        leg_est = self._pose_leg_time(position, orientation, target_position, target_orientation)
+        allocation = max(self.MIN_MOVE_TIMEOUT, leg_est * self.MOVE_TIMEOUT_SCALE)
+        return min(self.MOVE_TIMEOUT, max_affordable, allocation)
 
-    def _score_retry_is_affordable(self, checkpoint, remaining_route):
-        estimate = self._estimate_checkpoint_score(checkpoint)
+    def _build_score_correction_target(self, checkpoint, estimate):
+        """Choose a marker-aware target pose for a small score-improvement move."""
+        with self._state_lock:
+            position = self._current_position
+        target_pos = list(checkpoint['position'])
+        if position is not None and checkpoint['marker_position'] is not None and self._sim_mode != 'beginners':
+            pos_info = estimate['criteria'].get('position') if estimate else None
+            if (pos_info is not None and pos_info['bands'] and
+                    pos_info['level'] >= estimate['best_level'] and
+                    pos_info['error'] <= pos_info['bands'][0][0] * self.POSITION_LOCK_MARGIN_RATIO):
+                # Position is already safely inside the top band: hold position
+                # and re-aim directly at the marker to fix centering/roll fast.
+                target_pos = list(position)
+        target_ori = (
+            self._marker_aimed_quaternion(
+                target_pos, checkpoint['marker_position'], checkpoint['quaternion'])
+            if self._sim_mode != 'beginners' else list(checkpoint['quaternion'])
+        )
+        return target_pos, target_ori
+
+    def _score_retry_is_affordable(self, checkpoint, remaining_route, estimate=None):
+        if estimate is None:
+            estimate = self._estimate_checkpoint_score(checkpoint)
         if estimate is None or estimate['level'] >= estimate['best_level']:
-            return False, estimate
+            return False, estimate, None, None
 
         # Avoid repeating a clearly bad approach. Retry only near the outer scoring
-        # margins, where tracking correction can plausibly improve the result.
+        # margins, where a small pose/aim adjustment can plausibly gain points.
         for criterion in estimate['criteria'].values():
             bands = criterion['bands']
-            if bands and criterion['error'] > bands[-1][0] * 1.25:
-                return False, estimate
+            if bands and criterion['error'] > bands[-1][0] * self.SCORE_RETRY_MARGIN_FACTOR:
+                return False, estimate, None, None
 
         route_time = self._estimate_route_time(remaining_route)
         with self._state_lock:
             position = self._current_position
             orientation = self._current_orientation
         if position is None:
-            return False, estimate
+            return False, estimate, None, None
         orientation = orientation or [0.0, 0.0, 0.0, 1.0]
-        retry_time = min(15.0, max(self.MIN_MOVE_TIMEOUT,
-                                   self._leg_time(position, orientation, checkpoint)))
+        corr_pos, corr_ori = self._build_score_correction_target(checkpoint, estimate)
+        retry_time = max(
+            self.MIN_MOVE_TIMEOUT,
+            self._pose_leg_time(position, orientation, corr_pos, corr_ori),
+        )
         reserved = (self.FINISH_RESERVE + self.SCORE_RETRY_SLACK +
                     (len(remaining_route) + 1) * self.CHECKPOINT_EVENT_RESERVE +
                     route_time * 1.15 + retry_time * self.MOVE_TIMEOUT_SCALE)
-        return self._remaining_time() > reserved, estimate
+        return self._remaining_time() > reserved, estimate, corr_pos, corr_ori
 
     def _wait_until_stable(self):
         """Give residual motion a short chance to settle before scoring a pass."""
@@ -430,7 +629,7 @@ class UserTemplate:
         return False
 
     def _plan_short_route(self, checkpoints, goalpoint_id=None):
-        """Minimize estimated movement time while visiting every checkpoint once."""
+        """Minimize estimated transition time while visiting every checkpoint once."""
         with self._state_lock:
             current_position = self._current_position
             current_orientation = self._current_orientation
@@ -442,30 +641,21 @@ class UserTemplate:
             rospy.logwarn('Goal checkpoint %d is missing from the checkpoint list', goalpoint_id)
 
         def leg_time(left_position, left_orientation, right_position, right_orientation):
-            distance = math.sqrt(sum(
-                (left_position[axis] - right_position[axis]) ** 2
-                for axis in range(3)))
-            dot = abs(sum(left_orientation[index] * right_orientation[index]
-                          for index in range(4)))
-            angle = 2.0 * math.acos(min(1.0, dot))
-            return max(distance / self.ROUTE_LINEAR_SPEED,
-                       angle / self.ROUTE_ANGULAR_SPEED) + self.ROUTE_SETTLE_TIME
+            return self._pose_leg_time(
+                left_position, left_orientation, right_position, right_orientation)
 
         if not remaining:
             route = []
         elif current_position is None:
             rospy.logwarn('Navigation pose not ready; visiting checkpoints by ID')
             route = sorted(remaining, key=lambda item: item['checkpoint_id'])
-        elif len(remaining) <= 15:
-            # Estimate each leg by the slower of translation and rotation. This
-            # makes the route account for camera/body reorientation as well as distance.
+        elif len(remaining) <= self.EXACT_ROUTE_LIMIT:
             count = len(remaining)
             start_orientation = current_orientation or [0.0, 0.0, 0.0, 1.0]
-            start_costs = [leg_time(current_position, start_orientation,
-                                    item['position'], item['quaternion'])
+            start_costs = [self._leg_time(current_position, start_orientation, item)
                            for item in remaining]
-            leg_costs = [[leg_time(left['position'], left['quaternion'],
-                                   right['position'], right['quaternion'])
+            leg_costs = [[self._leg_time(left['position'],
+                                         self._checkpoint_route_orientation(left), right)
                           for right in remaining] for left in remaining]
             costs = {}
             parents = {}
@@ -494,8 +684,10 @@ class UserTemplate:
             last = min(
                 range(count),
                 key=lambda index: costs[(full_mask, index)] + (
-                    leg_time(remaining[index]['position'], remaining[index]['quaternion'],
-                             goal['position'], goal['quaternion']) if goal is not None else 0.0))
+                    self._leg_time(
+                        remaining[index]['position'],
+                        self._checkpoint_route_orientation(remaining[index]), goal)
+                    if goal is not None else 0.0))
             order = []
             mask = full_mask
             while last is not None:
@@ -505,16 +697,43 @@ class UserTemplate:
                 last = previous
             route = [remaining[index] for index in reversed(order)]
         else:
-            # Guard against unexpectedly large custom missions.
+            # Nearest-neighbor seed followed by 2-opt refinement for large custom missions.
+            start_pos = current_position
+            start_ori = current_orientation or [0.0, 0.0, 0.0, 1.0]
+            pool = list(remaining)
             route = []
-            while remaining:
-                orientation = current_orientation or [0.0, 0.0, 0.0, 1.0]
-                next_checkpoint = min(remaining, key=lambda item: leg_time(
-                    current_position, orientation, item['position'], item['quaternion']))
+            pos, ori = start_pos, start_ori
+            while pool:
+                next_checkpoint = min(pool, key=lambda item: leg_time(
+                    pos, ori, item['position'], self._checkpoint_route_orientation(item)))
                 route.append(next_checkpoint)
-                remaining.remove(next_checkpoint)
-                current_position = next_checkpoint['position']
-                current_orientation = next_checkpoint['quaternion']
+                pool.remove(next_checkpoint)
+                pos = next_checkpoint['position']
+                ori = self._checkpoint_route_orientation(next_checkpoint)
+
+            def route_cost(seq):
+                total = self._leg_time(start_pos, start_ori, seq[0])
+                for idx in range(len(seq) - 1):
+                    total += self._leg_time(
+                        seq[idx]['position'], self._checkpoint_route_orientation(seq[idx]),
+                        seq[idx + 1])
+                if goal is not None:
+                    total += self._leg_time(
+                        seq[-1]['position'], self._checkpoint_route_orientation(seq[-1]), goal)
+                return total
+
+            best_cost = route_cost(route)
+            improved = True
+            while improved and len(route) > 2:
+                improved = False
+                for i in range(len(route) - 1):
+                    for j in range(i + 1, len(route)):
+                        candidate = route[:i] + list(reversed(route[i:j + 1])) + route[j + 1:]
+                        candidate_cost = route_cost(candidate)
+                        if candidate_cost + 1e-6 < best_cost:
+                            route = candidate
+                            best_cost = candidate_cost
+                            improved = True
 
         if goal is not None:
             route.append(goal)
@@ -523,27 +742,289 @@ class UserTemplate:
                       [item['checkpoint_id'] for item in route])
         return route
 
-    def _move_to_checkpoint(self, checkpoint, timeout=None):
-        checkpoint_id = checkpoint['checkpoint_id']
+    @staticmethod
+    def _is_action_active_state(state):
+        # actionlib SimpleClientGoalState / GoalStatus non-terminal states:
+        # PENDING(0), ACTIVE(1), RECALLING(6), PREEMPTING(7)
+        return state in (0, 1, 6, 7)
+
+    def _ensure_client_idle(self, name, client, cancel_timeout):
+        if not self._is_action_active_state(client.get_state()):
+            return True
+        rospy.logwarn('%s still has an active/pending goal; waiting for completion before issuing next', name)
+        wait_limit = min(cancel_timeout, max(0.0, self._remaining_time() - self.FINISH_RESERVE))
+        if wait_limit > 0.0 and client.wait_for_result(rospy.Duration(wait_limit * 0.5)):
+            return True
+        client.cancel_goal()
+        if wait_limit > 0.0 and client.wait_for_result(rospy.Duration(wait_limit)):
+            return True
+        rospy.logerr('%s cancellation is still pending; cannot send overlapping goal', name)
+        return False
+
+    @classmethod
+    def _fan_forces(cls, force_body, torque_body):
+        wrench = (
+            force_body[0], force_body[1], force_body[2],
+            torque_body[0], torque_body[1], torque_body[2],
+        )
+        forces = [0.0] * 8
+        for k in range(6):
+            mag = abs(wrench[k])
+            if mag <= 0.0:
+                continue
+            weights = cls.FAN_WP if wrench[k] >= 0.0 else cls.FAN_WM
+            for fan_idx in range(8):
+                forces[fan_idx] += weights[fan_idx][k] * mag
+        return forces
+
+    @classmethod
+    def _max_axis_force(cls, dir_body):
+        max_f = max(cls._fan_forces(dir_body, (0.0, 0.0, 0.0)))
+        return 0.054 / max_f if max_f > 1e-9 else 0.15
+
+    @classmethod
+    def _max_axis_torque(cls, axis_body):
+        max_t = max(cls._fan_forces((0.0, 0.0, 0.0), axis_body))
+        return 0.026 / max_t if max_t > 1e-9 else 0.005
+
+    def _publish_wrench(self, force_body, torque_body):
+        msg = WrenchStamped()
+        msg.header.stamp = rospy.Time.now()
+        msg.header.frame_id = 'body'
+        msg.wrench.force.x = force_body[0]
+        msg.wrench.force.y = force_body[1]
+        msg.wrench.force.z = force_body[2]
+        msg.wrench.torque.x = torque_body[0]
+        msg.wrench.torque.y = torque_body[1]
+        msg.wrench.torque.z = torque_body[2]
+        self._wrench_publisher.publish(msg)
+
+    def _publish_zero_wrench(self):
+        self._publish_wrench((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+    def _ensure_wrench_standby(self):
+        """Ensure ctl_only is in STAND_BY so it does not publish conflicting /ctl/wrench."""
+        with self._state_lock:
+            ctl_status = self._ctl_status
+            nav_stamp = self._nav_stamp
+        if ctl_status == CtlStatusType.STAND_BY:
+            return True
+        if not self._ensure_client_idle('/ctl/command', self._command_client, self.CANCEL_TIMEOUT):
+            return False
+
+        goal = CtlCommandGoal()
+        goal.target.header.stamp = nav_stamp if nav_stamp is not None else rospy.Time.now()
+        goal.target.header.frame_id = 'iss_body'
+        goal.target.pose.orientation.w = 1.0
+        goal.type.type = CtlStatusType.STAND_BY
+        self._command_client.send_goal(goal)
+        wait_ok = self._command_client.wait_for_result(rospy.Duration(2.0))
+        if not wait_ok:
+            self._command_client.cancel_goal()
+            self._command_client.wait_for_result(rospy.Duration(2.0))
+            return False
+        deadline = time.monotonic() + 0.5
+        while not rospy.is_shutdown() and time.monotonic() < deadline:
+            with self._state_lock:
+                if self._ctl_status == CtlStatusType.STAND_BY:
+                    time.sleep(0.05)
+                    return True
+            time.sleep(0.02)
+        with self._state_lock:
+            return self._ctl_status in (None, CtlStatusType.STAND_BY)
+
+    def _move_to_pose_wrench(self, checkpoint_id, target_position, aimed_orientation,
+                             timeout, score_checkpoint=None):
+        """Translate and align camera simultaneously using linear PD control on /ctl/wrench."""
+        if not self._ensure_wrench_standby():
+            rospy.logwarn('Could not confirm ctl_only STAND_BY; falling back to /ctl/command')
+            return None
+
+        target_pos = (float(target_position[0]), float(target_position[1]), float(target_position[2]))
+        q_goal = self._normalize_quaternion(aimed_orientation)
+        pos_tol = self.WRENCH_POS_TOL
+        att_tol_deg = self.WRENCH_ATT_TOL_DEG
+        if score_checkpoint is not None:
+            dist_bands = score_checkpoint.get('distance_bands') or []
+            if dist_bands:
+                pos_tol = min(pos_tol, dist_bands[0][0] * 0.50)
+            if self._sim_mode != 'beginners':
+                for key in ('centering_bands', 'roll_bands'):
+                    abands = score_checkpoint.get(key) or []
+                    if abands:
+                        att_tol_deg = min(att_tol_deg, abands[0][0] * 0.40)
+
+        rospy.loginfo(
+            'Moving robot to checkpoint %d via simultaneous linear /ctl/wrench (timeout=%.1f s)',
+            checkpoint_id, timeout)
+        deadline = time.monotonic() + max(0.0, timeout)
+        stable_since = None
+        try:
+            while not rospy.is_shutdown() and time.monotonic() < deadline:
+                with self._state_lock:
+                    stop_requested = self._stop_requested
+                    ctl_status = self._ctl_status
+                    pos = self._current_position
+                    ori = self._current_orientation
+                    vel = self._linear_velocity
+                    omega = self._angular_velocity
+                    nav_age = (time.monotonic() - self._nav_monotonic) if self._nav_monotonic is not None else 999.0
+
+                if stop_requested:
+                    return False
+                if ctl_status not in (None, CtlStatusType.STAND_BY):
+                    rospy.logwarn('ctl_only left STAND_BY (status=%s); stopping /ctl/wrench', ctl_status)
+                    self._publish_zero_wrench()
+                    return False
+                if pos is None or ori is None or vel is None or omega is None or nav_age > 1.0:
+                    self._publish_zero_wrench()
+                    time.sleep(self.WRENCH_CONTROL_DT)
+                    continue
+
+                q_m = self._normalize_quaternion(ori)
+                q_m_conj = (-q_m[0], -q_m[1], -q_m[2], q_m[3])
+
+                # Linear position-velocity control law: v_ref = min(v_max, sqrt(2*a*d), k_v*d)
+                dx = target_pos[0] - pos[0]
+                dy = target_pos[1] - pos[1]
+                dz = target_pos[2] - pos[2]
+                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                if dist > 1e-6:
+                    dir_world = (dx / dist, dy / dist, dz / dist)
+                    dir_body = self._rotate_vector(dir_world, q_m_conj)
+                    a_avail = (self._max_axis_force(dir_body) * 0.85) / self.BODY_MASS
+                    v_speed = min(
+                        self.LINEAR_MAX_SPEED,
+                        math.sqrt(2.0 * a_avail * dist),
+                        self.LINEAR_VELOCITY_GAIN * dist,
+                    )
+                    v_ref = (v_speed * dir_world[0], v_speed * dir_world[1], v_speed * dir_world[2])
+                else:
+                    v_ref = (0.0, 0.0, 0.0)
+
+                a_cmd = (
+                    self.LINEAR_ACCEL_GAIN * (v_ref[0] - vel[0]),
+                    self.LINEAR_ACCEL_GAIN * (v_ref[1] - vel[1]),
+                    self.LINEAR_ACCEL_GAIN * (v_ref[2] - vel[2]),
+                )
+                f_world = (a_cmd[0] * self.BODY_MASS, a_cmd[1] * self.BODY_MASS, a_cmd[2] * self.BODY_MASS)
+                f_body = self._rotate_vector(f_world, q_m_conj)
+
+                # Simultaneous shortest-arc quaternion linear rate control law
+                dot_q = sum(q_goal[i] * q_m[i] for i in range(4))
+                q_target = [-v for v in q_goal] if dot_q < 0.0 else q_goal
+                q_target_conj = (-q_target[0], -q_target[1], -q_target[2], q_target[3])
+                qe = self._quaternion_multiply(q_target_conj, q_m)
+                if qe[3] < 0.0:
+                    qe = [-v for v in qe]
+                sin_half = math.sqrt(qe[0] * qe[0] + qe[1] * qe[1] + qe[2] * qe[2])
+                theta = 2.0 * math.atan2(sin_half, qe[3])
+                if sin_half > 1e-7:
+                    err_axis = (-qe[0] / sin_half, -qe[1] / sin_half, -qe[2] / sin_half)
+                    alpha_avail = (self._max_axis_torque(err_axis) * 0.85) / self.BODY_INERTIA
+                    w_speed = min(
+                        self.ANGULAR_MAX_SPEED,
+                        math.sqrt(2.0 * alpha_avail * theta),
+                        self.ANGULAR_RATE_GAIN * theta,
+                    )
+                    wc = (w_speed * err_axis[0], w_speed * err_axis[1], w_speed * err_axis[2])
+                else:
+                    wc = (0.0, 0.0, 0.0)
+
+                t_scale = self.ANGULAR_TORQUE_GAIN * self.BODY_INERTIA
+                t_body = [
+                    t_scale * (wc[0] - omega[0]),
+                    t_scale * (wc[1] - omega[1]),
+                    t_scale * (wc[2] - omega[2]),
+                ]
+
+                # Fan-safe proportional desaturation: reserve torque capacity, scale force
+                # so no fan exceeds WRENCH_FAN_TOTAL_LIMIT (< 0.06 N) and n_saturation never trips.
+                fj_t = self._fan_forces((0.0, 0.0, 0.0), t_body)
+                max_fj_t = max(fj_t)
+                if max_fj_t > self.WRENCH_FAN_TORQUE_LIMIT:
+                    ratio_t = self.WRENCH_FAN_TORQUE_LIMIT / max_fj_t
+                    t_body = [val * ratio_t for val in t_body]
+                    fj_t = [val * ratio_t for val in fj_t]
+
+                fj_tot = self._fan_forces(f_body, t_body)
+                if max(fj_tot) > self.WRENCH_FAN_TOTAL_LIMIT:
+                    fj_f = self._fan_forces(f_body, (0.0, 0.0, 0.0))
+                    scale_f = 1.0
+                    for idx in range(8):
+                        if fj_f[idx] > 1e-9:
+                            avail = max(0.002, self.WRENCH_FAN_TOTAL_LIMIT - fj_t[idx])
+                            scale_f = min(scale_f, avail / fj_f[idx])
+                    scale_f = max(0.0, scale_f)
+                    f_body = [val * scale_f for val in f_body]
+
+                self._publish_wrench(f_body, t_body)
+
+                ang_deg = math.degrees(theta)
+                speed_lin = math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
+                speed_ang = math.sqrt(omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2])
+                now = time.monotonic()
+                if (dist <= pos_tol and ang_deg <= att_tol_deg and
+                        speed_lin <= self.WRENCH_VEL_TOL and speed_ang <= self.WRENCH_OMEGA_TOL):
+                    if stable_since is None:
+                        stable_since = now
+                    elif now - stable_since >= self.WRENCH_HOLD_TIME:
+                        self._publish_zero_wrench()
+                        return True
+                else:
+                    stable_since = None
+
+                time.sleep(self.WRENCH_CONTROL_DT)
+
+            rospy.logerr('Linear wrench movement to checkpoint %d timed out', checkpoint_id)
+            return False
+        finally:
+            self._publish_zero_wrench()
+
+    def _move_to_pose(self, checkpoint_id, target_position, target_orientation,
+                      marker_position=None, timeout=None, score_checkpoint=None):
+        with self._state_lock:
+            if self._stop_requested or not self._command_safe:
+                return False
         timeout = min(self.MOVE_TIMEOUT,
                       timeout if timeout is not None else self.MOVE_TIMEOUT,
                       self._remaining_time() - self.FINISH_RESERVE)
         if timeout <= 0.0:
             return False
+
+        aimed_orientation = (
+            self._marker_aimed_quaternion(target_position, marker_position, target_orientation)
+            if self._sim_mode != 'beginners' and marker_position is not None
+            else self._normalize_quaternion(target_orientation)
+        )
+
+        if self.USE_WRENCH_CONTROL:
+            wrench_result = self._move_to_pose_wrench(
+                checkpoint_id, target_position, aimed_orientation,
+                timeout, score_checkpoint=score_checkpoint)
+            if wrench_result is not None:
+                return wrench_result
+
         if not self._wait_for_server('/ctl/command', self._command_client.wait_for_server,
                                      reserve=self.FINISH_RESERVE,
                                      max_wait=self.CHECKPOINT_EVENT_RESERVE):
+            return False
+        if not self._ensure_client_idle('/ctl/command', self._command_client, self.CANCEL_TIMEOUT):
+            with self._state_lock:
+                self._command_safe = False
             return False
 
         target = PoseStamped()
         target.header.stamp = rospy.Time.now()
         target.header.frame_id = 'iss_body'
-        target.pose.position.x, target.pose.position.y, target.pose.position.z = checkpoint['position']
+        target.pose.position.x, target.pose.position.y, target.pose.position.z = target_position
         (target.pose.orientation.x, target.pose.orientation.y,
-         target.pose.orientation.z, target.pose.orientation.w) = checkpoint['quaternion']
+         target.pose.orientation.z, target.pose.orientation.w) = aimed_orientation
         with self._state_lock:
+            if self._stop_requested:
+                return False
             current = self._current_orientation
-            if current is not None and sum(current[i] * checkpoint['quaternion'][i]
+            if current is not None and sum(current[i] * aimed_orientation[i]
                                            for i in range(4)) < 0.0:
                 target.pose.orientation.x *= -1.0
                 target.pose.orientation.y *= -1.0
@@ -555,19 +1036,20 @@ class UserTemplate:
         goal = CtlCommandGoal()
         goal.target = target
         goal.type.type = CtlStatusType.MOVE_TO_ABSOLUTE_TARGET
-        rospy.loginfo('Moving robot to checkpoint %d while aiming camera at marker',
-                      checkpoint_id)
+        rospy.loginfo('Moving robot to checkpoint %d via /ctl/command (timeout=%.1f s)',
+                      checkpoint_id, timeout)
         self._command_client.send_goal(goal)
         timeout = min(self.MOVE_TIMEOUT, timeout,
                       self._remaining_time() - self.FINISH_RESERVE)
-        with self._state_lock:
-            stop_requested = self._stop_requested
         try:
+            with self._state_lock:
+                stop_requested = self._stop_requested
             if stop_requested or timeout <= 0.0 or not self._command_client.wait_for_result(
                     rospy.Duration(timeout)):
                 rospy.logerr('Movement to checkpoint %d timed out or was stopped', checkpoint_id)
                 self._command_client.cancel_goal()
-                cancel_timeout = min(2.0, self._remaining_time() - self.FINISH_RESERVE)
+                cancel_timeout = min(self.CANCEL_TIMEOUT,
+                                     max(0.0, self._remaining_time() - self.FINISH_RESERVE))
                 cancelled = (cancel_timeout > 0.0 and self._command_client.wait_for_result(
                     rospy.Duration(cancel_timeout)))
                 with self._state_lock:
@@ -580,27 +1062,47 @@ class UserTemplate:
             result = self._command_client.get_result()
             success = result is not None and result.type == CtlCommandResult.TERMINATE_SUCCESS
             if not success:
-                rospy.logerr('Controller did not reach checkpoint %d successfully', checkpoint_id)
+                rospy.logerr('Controller did not reach checkpoint %d successfully (result=%s)',
+                             checkpoint_id, result.type if result is not None else None)
             return success
         finally:
             with self._state_lock:
                 self._action_active = False
 
+    def _move_to_checkpoint(self, checkpoint, timeout=None):
+        return self._move_to_pose(
+            checkpoint['checkpoint_id'],
+            checkpoint['position'],
+            checkpoint['quaternion'],
+            marker_position=checkpoint.get('marker_position'),
+            timeout=timeout,
+            score_checkpoint=checkpoint,
+        )
+
     def _notify_checkpoint_passed(self, checkpoint_id):
+        with self._state_lock:
+            if self._stop_requested or not self._checkpoint_safe:
+                return False
         if not self._wait_for_server('/event/checkpoint_passed', self._checkpoint_client.wait_for_server,
                                      reserve=self.FINISH_RESERVE,
                                      max_wait=self.CHECKPOINT_EVENT_RESERVE):
+            return False
+        if not self._ensure_client_idle(
+                '/event/checkpoint_passed', self._checkpoint_client, self.CHECKPOINT_CANCEL_TIMEOUT):
+            with self._state_lock:
+                self._checkpoint_safe = False
             return False
         goal = CheckpointPassedGoal(checkpoint_id=checkpoint_id)
         with self._state_lock:
             self._checkpoint_safe = False
         self._checkpoint_client.send_goal(goal)
-        timeout = min(self.CHECKPOINT_TIMEOUT, self.CHECKPOINT_EVENT_RESERVE,
-                      self._remaining_time() - self.FINISH_RESERVE)
+        timeout = min(self.CHECKPOINT_TIMEOUT,
+                      max(0.0, self._remaining_time() - self.FINISH_RESERVE))
         if timeout <= 0.0 or not self._checkpoint_client.wait_for_result(rospy.Duration(timeout)):
             rospy.logerr('Checkpoint evaluation timed out for checkpoint %d', checkpoint_id)
             self._checkpoint_client.cancel_goal()
-            cancel_timeout = min(2.0, self._remaining_time() - self.FINISH_RESERVE)
+            cancel_timeout = min(self.CHECKPOINT_CANCEL_TIMEOUT,
+                                 max(0.0, self._remaining_time() - self.FINISH_RESERVE))
             cancelled = (cancel_timeout > 0.0 and self._checkpoint_client.wait_for_result(
                 rospy.Duration(cancel_timeout)))
             with self._state_lock:
@@ -635,98 +1137,175 @@ class UserTemplate:
             raise RuntimeError('mission start was rejected')
 
         checkpoints = self._get_checkpoint_targets()
-        rospy.loginfo('Route estimate=%.1f s model=%.3f m/s %.3f rad/s settle=%.1f s; '
-                      'move scale=%.2f timeout=[%.1f, %.1f] s; retries move=%d score=%d slack=%.1f s; '
-                      'event reserve=%.1f s finish reserve=%.1f s; settle thresholds=%.3f m/s %.3f rad/s '
-                      'hold=%.2f s wait=%.2f s',
-                      self._estimate_route_time(checkpoints), self.ROUTE_LINEAR_SPEED,
-                      self.ROUTE_ANGULAR_SPEED, self.ROUTE_SETTLE_TIME,
+        rospy.loginfo('Route estimate=%.1f s wrench=%s v_max=%.2f w_max=%.2f '
+                      'trans_a=%.3f rot_a=%.3f settle=%.1f s; move scale=%.2f timeout=[%.1f, %.1f] s '
+                      'cancel=%.1f s; retries move=%d score=%d slack=%.1f s margin=%.2f; '
+                      'event reserve=%.1f s finish reserve=%.1f s',
+                      self._estimate_route_time(checkpoints), self.USE_WRENCH_CONTROL,
+                      self.LINEAR_MAX_SPEED, self.ANGULAR_MAX_SPEED,
+                      self.TRANS_ACCEL_EFF, self.ROT_ACCEL_EFF, self.ROUTE_SETTLE_TIME,
                       self.MOVE_TIMEOUT_SCALE, self.MIN_MOVE_TIMEOUT, self.MOVE_TIMEOUT,
+                      self.CANCEL_TIMEOUT,
                       self.MAX_MOVE_RETRIES, self.MAX_SCORE_CORRECTIONS, self.SCORE_RETRY_SLACK,
-                      self.CHECKPOINT_EVENT_RESERVE, self.FINISH_RESERVE,
-                      self.STABLE_LINEAR_SPEED, self.STABLE_ANGULAR_SPEED,
-                      self.STABLE_HOLD_TIME, self.STABLE_WAIT_TIMEOUT)
+                      self.SCORE_RETRY_MARGIN_FACTOR,
+                      self.CHECKPOINT_EVENT_RESERVE, self.FINISH_RESERVE)
+
+        pending = list(checkpoints)
         attempted = []
+        evaluated = set()
         failed = []
-        for index, checkpoint in enumerate(checkpoints):
-            route_remaining = checkpoints[index:]
+
+        while pending and not rospy.is_shutdown():
+            with self._state_lock:
+                if self._stop_requested:
+                    return False
+
             if self._remaining_time() <= self.FINISH_RESERVE:
                 rospy.logerr('Mission time is nearly exhausted; remaining checkpoints cannot be reached')
-                failed.extend(item['checkpoint_id'] for item in checkpoints
-                              if item['checkpoint_id'] not in attempted and
-                              item['checkpoint_id'] not in failed)
+                failed.extend(item['checkpoint_id'] for item in pending
+                              if item['checkpoint_id'] not in failed)
                 break
-            if rospy.is_shutdown():
-                return False
+
+            checkpoint = pending[0]
+            remaining_after = pending[1:]
             checkpoint_id = checkpoint['checkpoint_id']
-            attempted.append(checkpoint_id)
-            move_timeout = self._move_timeout_for_route(route_remaining)
+
+            if (len(pending) >= 2 and self._goalpoint_id is not None and
+                    pending[-1]['checkpoint_id'] == self._goalpoint_id):
+                goal_candidate = pending[-1]
+                with self._state_lock:
+                    curr_pos = self._current_position
+                    curr_ori = self._current_orientation
+                if curr_pos is not None:
+                    curr_ori = curr_ori or [0.0, 0.0, 0.0, 1.0]
+                    avail = (self._remaining_time() - self.FINISH_RESERVE -
+                             self.CHECKPOINT_EVENT_RESERVE)
+                    t_next = self._leg_time(curr_pos, curr_ori, checkpoint)
+                    t_next_to_goal = self._leg_time(
+                        checkpoint['position'], self._checkpoint_route_orientation(checkpoint),
+                        goal_candidate)
+                    t_direct_goal = self._leg_time(curr_pos, curr_ori, goal_candidate)
+                    if (avail < t_next + t_next_to_goal * 0.85 + self.CHECKPOINT_EVENT_RESERVE and
+                            t_direct_goal <= avail * 1.15 and
+                            t_direct_goal < t_next + t_next_to_goal * 0.85):
+                        rospy.logwarn(
+                            'Time budget tight (%.1f s avail); skipping intermediate %s to reach final checkpoint %d',
+                            avail, [item['checkpoint_id'] for item in pending[:-1]],
+                            goal_candidate['checkpoint_id'])
+                        failed.extend(item['checkpoint_id'] for item in pending[:-1]
+                                      if item['checkpoint_id'] not in failed)
+                        pending = [goal_candidate]
+                        checkpoint = pending[0]
+                        remaining_after = []
+                        checkpoint_id = checkpoint['checkpoint_id']
+
+            move_timeout = self._move_timeout_for_pose(
+                checkpoint['position'], self._checkpoint_route_orientation(checkpoint))
             if move_timeout <= 0.0:
                 rospy.logerr('No movement budget remains for checkpoint %d', checkpoint_id)
-                failed.append(checkpoint_id)
-                failed.extend(item['checkpoint_id'] for item in checkpoints[index + 1:])
+                failed.extend(item['checkpoint_id'] for item in pending
+                              if item['checkpoint_id'] not in failed)
                 break
+
+            attempted.append(checkpoint_id)
+            pending.pop(0)
             leg_started_at = time.monotonic()
             movement_ok = self._move_to_checkpoint(checkpoint, move_timeout)
             rospy.loginfo('Leg to %d took %.1f s (ok=%s timeout=%.1f)',
                           checkpoint_id, time.monotonic() - leg_started_at,
                           movement_ok, move_timeout)
+
+            estimate = None
             if not movement_ok:
                 rospy.logwarn('First movement attempt failed for checkpoint %d', checkpoint_id)
-                next_route = checkpoints[index + 1:]
-                next_route_time = self._estimate_route_time(next_route)
-                retry_reserve = (self.FINISH_RESERVE + self.SCORE_RETRY_SLACK +
-                                 len(route_remaining) * self.CHECKPOINT_EVENT_RESERVE +
-                                 next_route_time * 1.15)
                 with self._state_lock:
                     command_safe = self._command_safe
-                if (self.MAX_MOVE_RETRIES > 0 and command_safe and
-                        self._remaining_time() > retry_reserve + self.MIN_MOVE_TIMEOUT):
-                    with self._state_lock:
-                        current_position = self._current_position
-                        current_orientation = self._current_orientation
-                    retry_estimate = self._leg_time(
-                        current_position, current_orientation or [0.0, 0.0, 0.0, 1.0], checkpoint)
-                    retry_budget = self._remaining_time() - retry_reserve
-                    retry_timeout = min(self.MOVE_TIMEOUT, retry_budget,
-                                        max(self.MIN_MOVE_TIMEOUT,
-                                            retry_estimate * self.MOVE_TIMEOUT_SCALE))
-                    movement_ok = self._move_to_checkpoint(checkpoint, retry_timeout)
-                if not movement_ok:
-                    rospy.logerr('Could not reach checkpoint %d; continuing route',
-                                 checkpoint_id)
+                if not command_safe:
                     failed.append(checkpoint_id)
-                    with self._state_lock:
-                        command_safe = self._command_safe
-                    if not command_safe:
-                        failed.extend(item['checkpoint_id'] for item in checkpoints
-                                      if item['checkpoint_id'] not in attempted and
-                                      item['checkpoint_id'] not in failed)
-                        break
-                    continue
+                    failed.extend(item['checkpoint_id'] for item in pending
+                                  if item['checkpoint_id'] not in failed)
+                    break
 
-            # Score locally using the same three criteria as the judge before sending
-            # the one-shot checkpoint event. The event result itself only means accepted.
-            self._wait_until_stable()
-            score_retry_used = 0
-            affordable, estimate = self._score_retry_is_affordable(
-                checkpoint, checkpoints[index + 1:])
+                self._wait_until_stable()
+                estimate = self._estimate_checkpoint_score(checkpoint)
+                already_top_band = (
+                    estimate is not None and estimate['level'] >= estimate['best_level']
+                )
+                if not already_top_band:
+                    next_route_time = self._estimate_route_time(remaining_after)
+                    retry_reserve = (
+                        self.FINISH_RESERVE + self.SCORE_RETRY_SLACK +
+                        (len(remaining_after) + 1) * self.CHECKPOINT_EVENT_RESERVE +
+                        next_route_time * 1.10
+                    )
+                    if (self.MAX_MOVE_RETRIES > 0 and
+                            self._remaining_time() > retry_reserve + self.MIN_MOVE_TIMEOUT):
+                        with self._state_lock:
+                            current_position = self._current_position
+                            current_orientation = self._current_orientation
+                        retry_estimate = (
+                            self._leg_time(current_position,
+                                           current_orientation or [0.0, 0.0, 0.0, 1.0],
+                                           checkpoint)
+                            if current_position is not None else self.MIN_MOVE_TIMEOUT
+                        )
+                        retry_budget = self._remaining_time() - retry_reserve
+                        retry_timeout = min(
+                            self.MOVE_TIMEOUT, retry_budget,
+                            max(self.MIN_MOVE_TIMEOUT, retry_estimate * self.MOVE_TIMEOUT_SCALE),
+                        )
+                        retry_started = time.monotonic()
+                        movement_ok = self._move_to_checkpoint(checkpoint, retry_timeout)
+                        rospy.loginfo('Retry leg to %d took %.1f s (ok=%s timeout=%.1f)',
+                                      checkpoint_id, time.monotonic() - retry_started,
+                                      movement_ok, retry_timeout)
+                        with self._state_lock:
+                            command_safe = self._command_safe
+                        if not command_safe:
+                            failed.append(checkpoint_id)
+                            failed.extend(item['checkpoint_id'] for item in pending
+                                          if item['checkpoint_id'] not in failed)
+                            break
+
+                self._wait_until_stable()
+                estimate = self._estimate_checkpoint_score(checkpoint)
+                if not movement_ok and (estimate is None or estimate['level'] == 0):
+                    rospy.logerr('Could not reach checkpoint %d; skipping safely', checkpoint_id)
+                    failed.append(checkpoint_id)
+                    if len(pending) > 1:
+                        goal_id = (
+                            self._goalpoint_id
+                            if (self._goalpoint_id is not None and
+                                any(item['checkpoint_id'] == self._goalpoint_id for item in pending))
+                            else None
+                        )
+                        pending = self._plan_short_route(pending, goalpoint_id=goal_id)
+                    continue
+                if not movement_ok and estimate is not None and estimate['level'] > 0:
+                    rospy.logwarn('Checkpoint %d move ended incomplete, but pose is already in scoring band level=%d/%d',
+                                  checkpoint_id, estimate['level'], estimate['best_level'])
+            else:
+                self._wait_until_stable()
+                estimate = self._estimate_checkpoint_score(checkpoint)
+
             if estimate is not None:
                 rospy.loginfo('Checkpoint %d estimated level=%d/%d criteria=%s',
                               checkpoint_id, estimate['level'], estimate['best_level'],
                               estimate['criteria'])
+
+            score_retry_used = 0
+            affordable, estimate, corr_pos, corr_ori = self._score_retry_is_affordable(
+                checkpoint, remaining_after, estimate)
             if score_retry_used < self.MAX_SCORE_CORRECTIONS and affordable:
-                with self._state_lock:
-                    current_position = self._current_position
-                    current_orientation = self._current_orientation
-                retry_estimate = self._leg_time(
-                    current_position, current_orientation or [0.0, 0.0, 0.0, 1.0], checkpoint)
-                retry_timeout = min(self.MOVE_TIMEOUT, max(self.MIN_MOVE_TIMEOUT,
-                    min(15.0, retry_estimate) * self.MOVE_TIMEOUT_SCALE))
-                if retry_timeout > 0.0:
-                    rospy.loginfo('Score correction for checkpoint %d: repeating combined pose move',
-                                  checkpoint_id)
-                    if self._move_to_checkpoint(checkpoint, retry_timeout):
+                correction_timeout = self._move_timeout_for_pose(corr_pos, corr_ori)
+                if correction_timeout > 0.0:
+                    rospy.loginfo('Score correction for checkpoint %d: micro-adjusting toward marker (timeout=%.1f s)',
+                                  checkpoint_id, correction_timeout)
+                    if self._move_to_pose(
+                            checkpoint_id, corr_pos, corr_ori,
+                            marker_position=checkpoint.get('marker_position'),
+                            timeout=correction_timeout,
+                            score_checkpoint=checkpoint):
                         score_retry_used += 1
                         self._wait_until_stable()
                         estimate = self._estimate_checkpoint_score(checkpoint)
@@ -740,25 +1319,33 @@ class UserTemplate:
                             command_safe = self._command_safe
                         if not command_safe:
                             failed.append(checkpoint_id)
-                            failed.extend(item['checkpoint_id'] for item in checkpoints[index + 1:])
+                            failed.extend(item['checkpoint_id'] for item in pending
+                                          if item['checkpoint_id'] not in failed)
                             break
                         self._wait_until_stable()
                         estimate = self._estimate_checkpoint_score(checkpoint)
-            # The simulator evaluates position, camera centering, and attitude here.
-            if not self._notify_checkpoint_passed(checkpoint_id):
-                rospy.logerr('Could not submit checkpoint %d result; continuing route', checkpoint_id)
-                failed.append(checkpoint_id)
-                with self._state_lock:
-                    checkpoint_safe = self._checkpoint_safe
-                if not checkpoint_safe:
-                    failed.extend(item['checkpoint_id'] for item in checkpoints[index + 1:])
-                    break
 
-        rospy.loginfo('Checkpoint attempts complete: attempted=%d failed=%s',
-                      len(attempted), failed)
+            # The simulator evaluates position, camera centering, and attitude here.
+            if checkpoint_id not in evaluated:
+                evaluated.add(checkpoint_id)
+                if not self._notify_checkpoint_passed(checkpoint_id):
+                    rospy.logerr('Could not submit checkpoint %d result; continuing route', checkpoint_id)
+                    failed.append(checkpoint_id)
+                    with self._state_lock:
+                        checkpoint_safe = self._checkpoint_safe
+                    if not checkpoint_safe:
+                        failed.extend(item['checkpoint_id'] for item in pending
+                                      if item['checkpoint_id'] not in failed)
+                        break
+
+        rospy.loginfo('Checkpoint attempts complete: attempted=%d evaluated=%d failed=%s',
+                      len(attempted), len(evaluated), failed)
 
         if rospy.is_shutdown():
             return False
+        with self._state_lock:
+            if self._stop_requested:
+                return False
         return self._notify_mission_finished()
 
     def _callback_start(self, msg):
@@ -780,6 +1367,7 @@ class UserTemplate:
             with self._state_lock:
                 action_active = self._action_active
                 self._stop_requested = True
+            self._publish_zero_wrench()
             if action_active:
                 self._command_client.cancel_goal()
             if self._checkpoint_client.get_state() in (0, 1, 6, 7):
