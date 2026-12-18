@@ -27,21 +27,22 @@ class UserTemplate:
     BODY_INERTIA = 0.0136
     FAN_MAX_THRUST = 0.06
     WRENCH_FAN_TOTAL_LIMIT = 0.056
-    WRENCH_FAN_TORQUE_LIMIT = 0.026
+    WRENCH_FAN_TORQUE_LIMIT = 0.028
+    WRENCH_FAN_CLOSE_TORQUE_LIMIT = 0.032
     WRENCH_CONTROL_DT = 0.04
     LINEAR_MAX_SPEED = 0.20
-    LINEAR_VELOCITY_GAIN = 0.90
-    LINEAR_ACCEL_GAIN = 2.50
-    WRENCH_BRAKE_SAFETY = 0.45
+    LINEAR_VELOCITY_GAIN = 1.35
+    LINEAR_ACCEL_GAIN = 2.90
+    WRENCH_BRAKE_SAFETY = 0.62
     WRENCH_NAV_DELAY_COMP = 0.16
-    ANGULAR_MAX_SPEED = 0.32
-    ANGULAR_RATE_GAIN = 1.15
-    ANGULAR_TORQUE_GAIN = 2.90
-    WRENCH_POS_TOL = 0.05
-    WRENCH_ATT_TOL_DEG = 3.5
-    WRENCH_VEL_TOL = 0.020
-    WRENCH_OMEGA_TOL = 0.040
-    WRENCH_HOLD_TIME = 0.12
+    ANGULAR_MAX_SPEED = 0.40
+    ANGULAR_RATE_GAIN = 1.70
+    ANGULAR_TORQUE_GAIN = 3.40
+    WRENCH_POS_TOL = 0.055
+    WRENCH_ATT_TOL_DEG = 4.5
+    WRENCH_VEL_TOL = 0.036
+    WRENCH_OMEGA_TOL = 0.060
+    WRENCH_HOLD_TIME = 0.08
 
     # 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
     FAN_WP = (
@@ -79,21 +80,21 @@ class UserTemplate:
     SCORE_RETRY_SLACK = 3.0
     SCORE_RETRY_MARGIN_FACTOR = 1.25
     POSITION_LOCK_MARGIN_RATIO = 0.85
-    NAVIGATION_STARTUP_TIMEOUT = 15.0
+    NAVIGATION_STARTUP_TIMEOUT = 30.0
     EXACT_ROUTE_LIMIT = 14
     TRANS_SKIP_THRESHOLD = 0.03
-    TRANS_ACCEL_EFF = 0.013
-    TRANS_CRUISE_DIST = 1.5
+    TRANS_ACCEL_EFF = 0.017
+    TRANS_CRUISE_DIST = 1.4
     TRANS_CRUISE_SPEED = 0.19
     ROT_SKIP_THRESHOLD = 0.02
-    ROT_ACCEL_EFF = 0.12
-    ROT_CRUISE_ANGLE = 1.0
-    ROT_CRUISE_SPEED = 0.30
-    ROUTE_SETTLE_TIME = 2.2
-    STABLE_LINEAR_SPEED = 0.020
-    STABLE_ANGULAR_SPEED = 0.040
-    STABLE_HOLD_TIME = 0.15
-    STABLE_WAIT_TIMEOUT = 0.60
+    ROT_ACCEL_EFF = 0.16
+    ROT_CRUISE_ANGLE = 0.9
+    ROT_CRUISE_SPEED = 0.38
+    ROUTE_SETTLE_TIME = 1.4
+    STABLE_LINEAR_SPEED = 0.036
+    STABLE_ANGULAR_SPEED = 0.060
+    STABLE_HOLD_TIME = 0.10
+    STABLE_WAIT_TIMEOUT = 0.50
     READY_NAVIGATION_STATES = (
         NavigationStatus.NAV_FUSION,
         NavigationStatus.NAV_SLAM,
@@ -116,6 +117,7 @@ class UserTemplate:
         self._action_active = False
         self._command_safe = True
         self._checkpoint_safe = True
+        self._wrench_runtime = self.USE_WRENCH_CONTROL
         self._stop_requested = False
         self._mission_started_at = None
         self._goalpoint_id = None
@@ -127,6 +129,7 @@ class UserTemplate:
         self._linear_speed = None
         self._angular_speed = None
         self._nav_stamp = None
+        self._nav_sim_time = None
         self._nav_monotonic = None
         self._navigation_status = NavigationStatus.NAV_OFF
         self._ctl_status = None
@@ -144,10 +147,17 @@ class UserTemplate:
 
         rospy.set_param('/ib2_user/ready', True)  # DO NOT REMOVE THIS LINE
 
+    @staticmethod
+    def _now_sec():
+        sim_now = rospy.Time.now().to_sec()
+        if sim_now > 0.0:
+            return sim_now
+        return time.monotonic()
+
     def _remaining_time(self):
         if self._mission_started_at is None:
             return self.MISSION_LIMIT
-        return max(0.0, self.MISSION_LIMIT - (time.monotonic() - self._mission_started_at))
+        return max(0.0, self.MISSION_LIMIT - (self._now_sec() - self._mission_started_at))
 
     def _wait_for_server(self, name, wait_function, reserve=0.0, max_wait=10.0):
         timeout = min(max_wait, self._remaining_time() - reserve)
@@ -312,6 +322,8 @@ class UserTemplate:
             self._linear_speed = math.sqrt(linear.x ** 2 + linear.y ** 2 + linear.z ** 2)
             self._angular_speed = math.sqrt(angular.x ** 2 + angular.y ** 2 + angular.z ** 2)
             self._nav_stamp = message.pose.header.stamp
+            nav_sim = message.pose.header.stamp.to_sec() if message.pose.header.stamp is not None else 0.0
+            self._nav_sim_time = nav_sim if nav_sim > 0.0 else self._now_sec()
             self._nav_monotonic = time.monotonic()
             self._navigation_status = message.status.status
 
@@ -460,14 +472,21 @@ class UserTemplate:
                          for name, value, bands, level in measured},
         }
 
-    @classmethod
-    def _pose_leg_time(cls, left_position, left_orientation, right_position, right_orientation):
-        distance = math.sqrt(sum(
+    @staticmethod
+    def _distance_between(left_position, right_position):
+        return math.sqrt(sum(
             (left_position[axis] - right_position[axis]) ** 2 for axis in range(3)))
+
+    @classmethod
+    def _pose_leg_time(cls, left_position, left_orientation, right_position, right_orientation,
+                       use_wrench=None):
+        if use_wrench is None:
+            use_wrench = cls.USE_WRENCH_CONTROL
+        distance = cls._distance_between(left_position, right_position)
         dot = abs(sum(left_orientation[index] * right_orientation[index]
                       for index in range(4)))
         angle = 2.0 * math.acos(min(1.0, dot))
-        if cls.USE_WRENCH_CONTROL:
+        if use_wrench:
             if distance <= cls.TRANS_SKIP_THRESHOLD:
                 trans_time = 0.0
             elif distance <= cls.TRANS_CRUISE_DIST:
@@ -502,6 +521,7 @@ class UserTemplate:
         return self._pose_leg_time(
             left_position, left_orientation,
             checkpoint['position'], target_orientation,
+            use_wrench=self._wrench_runtime,
         )
 
     def _checkpoint_route_orientation(self, checkpoint):
@@ -524,10 +544,9 @@ class UserTemplate:
             orientation = self._checkpoint_route_orientation(checkpoint)
         return total
 
-    def _move_timeout_for_pose(self, target_position, target_orientation):
-        max_affordable = (
-            self._remaining_time() - self.FINISH_RESERVE - self.CHECKPOINT_EVENT_RESERVE
-        )
+    def _move_timeout_for_pose(self, target_position, target_orientation, is_goal=False):
+        reserve = 3.0 if is_goal else (self.FINISH_RESERVE + self.CHECKPOINT_EVENT_RESERVE)
+        max_affordable = self._remaining_time() - reserve
         if max_affordable <= 2.0:
             return 0.0
         with self._state_lock:
@@ -536,7 +555,9 @@ class UserTemplate:
         if position is None:
             return min(self.MOVE_TIMEOUT, max_affordable)
         orientation = orientation or [0.0, 0.0, 0.0, 1.0]
-        leg_est = self._pose_leg_time(position, orientation, target_position, target_orientation)
+        leg_est = self._pose_leg_time(
+            position, orientation, target_position, target_orientation,
+            use_wrench=self._wrench_runtime)
         allocation = max(self.MIN_MOVE_TIMEOUT, leg_est * self.MOVE_TIMEOUT_SCALE)
         return min(self.MOVE_TIMEOUT, max_affordable, allocation)
 
@@ -600,13 +621,14 @@ class UserTemplate:
 
     def _wait_until_stable(self):
         """Give residual motion a short chance to settle before scoring a pass."""
-        deadline = time.monotonic() + min(
-            self.STABLE_WAIT_TIMEOUT,
-            self._remaining_time() - self.FINISH_RESERVE)
+        start_sim = self._now_sec()
+        max_wait = max(0.0, min(self.STABLE_WAIT_TIMEOUT, self._remaining_time() - self.FINISH_RESERVE))
+        deadline = start_sim + max_wait
+        wall_deadline = time.monotonic() + max(2.0, max_wait * 4.0)
         stable_since = None
-        while not rospy.is_shutdown() and time.monotonic() < deadline:
+        while not rospy.is_shutdown() and self._now_sec() < deadline and time.monotonic() < wall_deadline:
             stable = self._is_settled()
-            now = time.monotonic()
+            now = self._now_sec()
             if stable:
                 if stable_since is None:
                     stable_since = now
@@ -614,7 +636,7 @@ class UserTemplate:
                     return True
             else:
                 stable_since = None
-            time.sleep(0.05)
+            time.sleep(0.04)
 
         rospy.logwarn('Robot did not fully settle before checkpoint evaluation; evaluating current pose')
         return False
@@ -633,8 +655,8 @@ class UserTemplate:
         rospy.logerr('Navigation did not become ready before mission start')
         return False
 
-    def _plan_short_route(self, checkpoints, goalpoint_id=None):
-        """Minimize estimated transition time while visiting every checkpoint once."""
+    def _plan_short_route(self, checkpoints, goalpoint_id=None, log_route=True):
+        """Plan the shortest closed-loop cycle starting at current pose and ending at Goal."""
         with self._state_lock:
             current_position = self._current_position
             current_orientation = self._current_orientation
@@ -644,10 +666,6 @@ class UserTemplate:
         remaining = [item for item in checkpoints if item is not goal]
         if goalpoint_id is not None and goal is None:
             rospy.logwarn('Goal checkpoint %d is missing from the checkpoint list', goalpoint_id)
-
-        def leg_time(left_position, left_orientation, right_position, right_orientation):
-            return self._pose_leg_time(
-                left_position, left_orientation, right_position, right_orientation)
 
         if not remaining:
             route = []
@@ -702,15 +720,20 @@ class UserTemplate:
                 last = previous
             route = [remaining[index] for index in reversed(order)]
         else:
-            # Nearest-neighbor seed followed by 2-opt refinement for large custom missions.
             start_pos = current_position
             start_ori = current_orientation or [0.0, 0.0, 0.0, 1.0]
             pool = list(remaining)
             route = []
             pos, ori = start_pos, start_ori
             while pool:
-                next_checkpoint = min(pool, key=lambda item: leg_time(
-                    pos, ori, item['position'], self._checkpoint_route_orientation(item)))
+                next_checkpoint = min(
+                    pool,
+                    key=lambda item: (
+                        self._leg_time(pos, ori, item),
+                        self._distance_between(pos, item['position']),
+                        item['checkpoint_id'],
+                    ),
+                )
                 route.append(next_checkpoint)
                 pool.remove(next_checkpoint)
                 pos = next_checkpoint['position']
@@ -743,8 +766,9 @@ class UserTemplate:
         if goal is not None:
             route.append(goal)
 
-        rospy.loginfo('Short route (%d checkpoints): %s', len(route),
-                      [item['checkpoint_id'] for item in route])
+        if log_route:
+            rospy.loginfo('Cycle route (%d checkpoints): %s', len(route),
+                          [item['checkpoint_id'] for item in route])
         return route
 
     @staticmethod
@@ -828,16 +852,20 @@ class UserTemplate:
         goal.target.pose.orientation.w = 1.0
         goal.type.type = CtlStatusType.STAND_BY
         self._command_client.send_goal(goal)
-        wait_ok = self._command_client.wait_for_result(rospy.Duration(2.0))
+        wait_ok = self._command_client.wait_for_result(rospy.Duration(2.5))
         if not wait_ok:
             self._command_client.cancel_goal()
             self._command_client.wait_for_result(rospy.Duration(2.0))
-            return False
-        deadline = time.monotonic() + 0.5
-        while not rospy.is_shutdown() and time.monotonic() < deadline:
             with self._state_lock:
                 if self._ctl_status == CtlStatusType.STAND_BY:
-                    time.sleep(0.05)
+                    return True
+            return False
+        deadline = self._now_sec() + 1.5
+        wall_deadline = time.monotonic() + 5.0
+        while not rospy.is_shutdown() and self._now_sec() < deadline and time.monotonic() < wall_deadline:
+            with self._state_lock:
+                if self._ctl_status == CtlStatusType.STAND_BY:
+                    time.sleep(0.04)
                     return True
             time.sleep(0.02)
         with self._state_lock:
@@ -847,13 +875,15 @@ class UserTemplate:
                              timeout, score_checkpoint=None):
         """Translate and align camera simultaneously using linear PD control on /ctl/wrench."""
         if not self._ensure_wrench_standby():
-            rospy.logwarn('Could not confirm ctl_only STAND_BY; falling back to /ctl/command')
+            rospy.logwarn('Could not confirm ctl_only STAND_BY; switching to /ctl/command mode')
+            self._wrench_runtime = False
             return None
 
         target_pos = (float(target_position[0]), float(target_position[1]), float(target_position[2]))
         q_goal_static = self._normalize_quaternion(aimed_orientation)
-        pos_tol = min(0.04, self.WRENCH_POS_TOL)
-        att_tol_deg = min(3.0, self.WRENCH_ATT_TOL_DEG)
+        pos_tol = self.WRENCH_POS_TOL
+        proj_pos_limit = max(pos_tol * 1.25, 0.070)
+        att_tol_deg = self.WRENCH_ATT_TOL_DEG
         marker_pos = None
         ref_q = q_goal_static
         cent_limit = None
@@ -861,7 +891,8 @@ class UserTemplate:
         if score_checkpoint is not None:
             dist_bands = score_checkpoint.get('distance_bands') or []
             if dist_bands:
-                pos_tol = min(pos_tol, dist_bands[0][0] * 0.40)
+                pos_tol = min(pos_tol, dist_bands[0][0] * 0.55)
+                proj_pos_limit = min(proj_pos_limit, dist_bands[0][0] * 0.70)
             if self._sim_mode != 'beginners':
                 marker_pos = score_checkpoint.get('marker_position')
                 if score_checkpoint.get('quaternion') is not None:
@@ -869,19 +900,23 @@ class UserTemplate:
                 cent_bands = score_checkpoint.get('centering_bands') or []
                 roll_bands = score_checkpoint.get('roll_bands') or []
                 if cent_bands:
-                    att_tol_deg = min(att_tol_deg, cent_bands[0][0] * 0.30)
-                    cent_limit = cent_bands[0][0] * 0.50
+                    att_tol_deg = min(6.0, cent_bands[0][0] * 0.60)
+                    cent_limit = cent_bands[0][0] * 0.55
                 if roll_bands:
-                    att_tol_deg = min(att_tol_deg, roll_bands[0][0] * 0.30)
-                    roll_limit = roll_bands[0][0] * 0.50
+                    att_tol_deg = min(att_tol_deg if cent_bands else 6.0, roll_bands[0][0] * 0.60)
+                    roll_limit = roll_bands[0][0] * 0.55
 
         rospy.loginfo(
             'Moving robot to checkpoint %d via simultaneous linear /ctl/wrench (timeout=%.1f s)',
             checkpoint_id, timeout)
-        deadline = time.monotonic() + max(0.0, timeout)
+        start_sim = self._now_sec()
+        deadline = start_sim + max(0.0, timeout)
+        soft_deadline = start_sim + max(2.0, timeout * 0.85)
+        wall_deadline = time.monotonic() + max(30.0, timeout * 6.0)
         stable_since = None
         try:
-            while not rospy.is_shutdown() and time.monotonic() < deadline:
+            while not rospy.is_shutdown() and self._now_sec() < deadline and time.monotonic() < wall_deadline:
+                now = self._now_sec()
                 with self._state_lock:
                     stop_requested = self._stop_requested
                     ctl_status = self._ctl_status
@@ -889,7 +924,8 @@ class UserTemplate:
                     ori = self._current_orientation
                     vel = self._linear_velocity
                     omega = self._angular_velocity
-                    nav_age = (time.monotonic() - self._nav_monotonic) if self._nav_monotonic is not None else 999.0
+                    nav_age = (now - self._nav_sim_time) if self._nav_sim_time is not None else 999.0
+                    wall_nav_age = (time.monotonic() - self._nav_monotonic) if self._nav_monotonic is not None else 999.0
 
                 if stop_requested:
                     return False
@@ -897,7 +933,7 @@ class UserTemplate:
                     rospy.logwarn('ctl_only left STAND_BY (status=%s); stopping /ctl/wrench', ctl_status)
                     self._publish_zero_wrench()
                     return False
-                if pos is None or ori is None or vel is None or omega is None or nav_age > 1.0:
+                if pos is None or ori is None or vel is None or omega is None or nav_age > 1.5 or wall_nav_age > 10.0:
                     self._publish_zero_wrench()
                     time.sleep(self.WRENCH_CONTROL_DT)
                     continue
@@ -911,11 +947,31 @@ class UserTemplate:
                 dist = math.sqrt(dx * dx + dy * dy + dz * dz)
                 speed_lin = math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
 
-                # Dynamically lock aim from actual pose near target to avoid 1/qw roll sensitivity.
+                in_score_band = True
+                if marker_pos is not None and (cent_limit is not None or roll_limit is not None):
+                    view_axis = self._unit_vector([
+                        marker_pos[axis] - pos[axis] for axis in range(3)])
+                    if cent_limit is not None:
+                        cam_fwd = self._unit_vector(self._rotate_vector([1.0, 0.0, 0.0], q_m))
+                        if self._vector_angle_deg(cam_fwd, view_axis) > cent_limit:
+                            in_score_band = False
+                    if in_score_band and roll_limit is not None:
+                        roll_err = abs(
+                            (self._twist_angle_deg(q_m, view_axis) -
+                             self._twist_angle_deg(ref_q, view_axis) + 180.0) % 360.0 - 180.0
+                        )
+                        if roll_err > roll_limit:
+                            in_score_band = False
+
+                # Only re-aim off target once inside pos_tol if lateral offset misses marker band.
                 q_goal = (
                     self._marker_aimed_quaternion(pos, marker_pos, ref_q)
-                    if marker_pos is not None and dist <= 0.15
+                    if marker_pos is not None and dist <= pos_tol and not in_score_band
                     else q_goal_static
+                )
+                torque_limit = (
+                    self.WRENCH_FAN_CLOSE_TORQUE_LIMIT
+                    if dist <= 0.12 else self.WRENCH_FAN_TORQUE_LIMIT
                 )
 
                 # Compute attitude torque FIRST so translation knows exact remaining fan headroom.
@@ -929,7 +985,8 @@ class UserTemplate:
                 theta = 2.0 * math.atan2(sin_half, qe[3])
                 if sin_half > 1e-7:
                     err_axis = (-qe[0] / sin_half, -qe[1] / sin_half, -qe[2] / sin_half)
-                    alpha_avail = (self._max_axis_torque(err_axis) * 0.75) / self.BODY_INERTIA
+                    alpha_avail = (self._max_axis_torque(err_axis) *
+                                   (torque_limit / 0.026) * 0.75) / self.BODY_INERTIA
                     w_speed = min(
                         self.ANGULAR_MAX_SPEED,
                         math.sqrt(2.0 * alpha_avail * theta),
@@ -947,8 +1004,8 @@ class UserTemplate:
                 ]
                 fj_t = self._fan_forces((0.0, 0.0, 0.0), t_body)
                 max_fj_t = max(fj_t)
-                if max_fj_t > self.WRENCH_FAN_TORQUE_LIMIT:
-                    ratio_t = self.WRENCH_FAN_TORQUE_LIMIT / max_fj_t
+                if max_fj_t > torque_limit:
+                    ratio_t = torque_limit / max_fj_t
                     t_body = [val * ratio_t for val in t_body]
                     fj_t = [val * ratio_t for val in fj_t]
 
@@ -957,7 +1014,12 @@ class UserTemplate:
                     dir_world = (dx / dist, dy / dist, dz / dist)
                     brake_dir_body = self._rotate_vector(
                         (-dir_world[0], -dir_world[1], -dir_world[2]), q_m_conj)
-                    a_brake = (self._available_axis_force(brake_dir_body, fj_t) *
+                    rot_headroom_scale = (
+                        0.20 if dist > 0.85 else
+                        (1.0 if dist < 0.45 else 1.0 - 0.80 * (dist - 0.45) / 0.40)
+                    )
+                    fj_t_brake = [val * rot_headroom_scale for val in fj_t]
+                    a_brake = (self._available_axis_force(brake_dir_body, fj_t_brake) *
                                self.WRENCH_BRAKE_SAFETY) / self.BODY_MASS
                     v_along = vel[0] * dir_world[0] + vel[1] * dir_world[1] + vel[2] * dir_world[2]
                     d_eff = max(0.0, dist - self.WRENCH_NAV_DELAY_COMP * max(0.0, v_along))
@@ -996,30 +1058,26 @@ class UserTemplate:
 
                 ang_deg = math.degrees(theta)
                 speed_ang = math.sqrt(omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2])
-                in_score_band = True
-                if marker_pos is not None and (cent_limit is not None or roll_limit is not None):
-                    view_axis = self._unit_vector([
-                        marker_pos[axis] - pos[axis] for axis in range(3)])
-                    if cent_limit is not None:
-                        cam_fwd = self._unit_vector(self._rotate_vector([1.0, 0.0, 0.0], q_m))
-                        if self._vector_angle_deg(cam_fwd, view_axis) > cent_limit:
-                            in_score_band = False
-                    if in_score_band and roll_limit is not None:
-                        roll_err = abs(
-                            (self._twist_angle_deg(q_m, view_axis) -
-                             self._twist_angle_deg(ref_q, view_axis) + 180.0) % 360.0 - 180.0
-                        )
-                        if roll_err > roll_limit:
-                            in_score_band = False
+                proj_dx = (pos[0] + vel[0] * 0.25) - target_pos[0]
+                proj_dy = (pos[1] + vel[1] * 0.25) - target_pos[1]
+                proj_dz = (pos[2] + vel[2] * 0.25) - target_pos[2]
+                dist_proj = math.sqrt(proj_dx * proj_dx + proj_dy * proj_dy + proj_dz * proj_dz)
 
-                now = time.monotonic()
-                if (dist <= pos_tol and ang_deg <= att_tol_deg and in_score_band and
+                now = self._now_sec()
+                if (dist <= pos_tol and dist_proj <= proj_pos_limit and
+                        ang_deg <= att_tol_deg and in_score_band and
                         speed_lin <= self.WRENCH_VEL_TOL and speed_ang <= self.WRENCH_OMEGA_TOL):
                     if stable_since is None:
                         stable_since = now
                     elif now - stable_since >= self.WRENCH_HOLD_TIME:
                         self._publish_zero_wrench()
                         return True
+                elif (now >= soft_deadline and dist <= max(pos_tol, 0.06) and in_score_band and
+                        speed_lin <= 0.050 and speed_ang <= 0.070):
+                    rospy.loginfo('Checkpoint %d soft-settled inside scoring band (dist=%.3f m v=%.3f m/s)',
+                                  checkpoint_id, dist, speed_lin)
+                    self._publish_zero_wrench()
+                    return True
                 else:
                     stable_since = None
 
@@ -1047,7 +1105,7 @@ class UserTemplate:
             else self._normalize_quaternion(target_orientation)
         )
 
-        if self.USE_WRENCH_CONTROL:
+        if self._wrench_runtime:
             wrench_result = self._move_to_pose_wrench(
                 checkpoint_id, target_position, aimed_orientation,
                 timeout, score_checkpoint=score_checkpoint)
@@ -1063,8 +1121,10 @@ class UserTemplate:
                 self._command_safe = False
             return False
 
+        with self._state_lock:
+            nav_stamp = self._nav_stamp
         target = PoseStamped()
-        target.header.stamp = rospy.Time.now()
+        target.header.stamp = nav_stamp if nav_stamp is not None else rospy.Time.now()
         target.header.frame_id = 'iss_body'
         target.pose.position.x, target.pose.position.y, target.pose.position.z = target_position
         (target.pose.orientation.x, target.pose.orientation.y,
@@ -1181,7 +1241,7 @@ class UserTemplate:
             raise RuntimeError('checkpoint evaluator is unavailable')
 
         # Start the five-minute budget with the simulator's mission-start event.
-        self._mission_started_at = time.monotonic()
+        self._mission_started_at = self._now_sec()
         if not self._notify_mission_start():
             raise RuntimeError('mission start was rejected')
 
@@ -1209,7 +1269,7 @@ class UserTemplate:
                 if self._stop_requested:
                     return False
 
-            if self._remaining_time() <= self.FINISH_RESERVE:
+            if self._remaining_time() <= 2.5:
                 rospy.logerr('Mission time is nearly exhausted; remaining checkpoints cannot be reached')
                 failed.extend(item['checkpoint_id'] for item in pending
                               if item['checkpoint_id'] not in failed)
@@ -1248,8 +1308,11 @@ class UserTemplate:
                         remaining_after = []
                         checkpoint_id = checkpoint['checkpoint_id']
 
+            is_goal_last = (not remaining_after and self._goalpoint_id is not None and
+                            checkpoint_id == self._goalpoint_id)
             move_timeout = self._move_timeout_for_pose(
-                checkpoint['position'], self._checkpoint_route_orientation(checkpoint))
+                checkpoint['position'], self._checkpoint_route_orientation(checkpoint),
+                is_goal=is_goal_last)
             if move_timeout <= 0.0:
                 rospy.logerr('No movement budget remains for checkpoint %d', checkpoint_id)
                 failed.extend(item['checkpoint_id'] for item in pending
@@ -1258,10 +1321,10 @@ class UserTemplate:
 
             attempted.append(checkpoint_id)
             pending.pop(0)
-            leg_started_at = time.monotonic()
+            leg_started_at = self._now_sec()
             movement_ok = self._move_to_checkpoint(checkpoint, move_timeout)
             rospy.loginfo('Leg to %d took %.1f s (ok=%s timeout=%.1f)',
-                          checkpoint_id, time.monotonic() - leg_started_at,
+                          checkpoint_id, self._now_sec() - leg_started_at,
                           movement_ok, move_timeout)
 
             estimate = None
@@ -1303,10 +1366,10 @@ class UserTemplate:
                             self.MOVE_TIMEOUT, retry_budget,
                             max(self.MIN_MOVE_TIMEOUT, retry_estimate * self.MOVE_TIMEOUT_SCALE),
                         )
-                        retry_started = time.monotonic()
+                        retry_started = self._now_sec()
                         movement_ok = self._move_to_checkpoint(checkpoint, retry_timeout)
                         rospy.loginfo('Retry leg to %d took %.1f s (ok=%s timeout=%.1f)',
-                                      checkpoint_id, time.monotonic() - retry_started,
+                                      checkpoint_id, self._now_sec() - retry_started,
                                       movement_ok, retry_timeout)
                         with self._state_lock:
                             command_safe = self._command_safe
@@ -1334,7 +1397,7 @@ class UserTemplate:
                     rospy.logwarn('Checkpoint %d move ended incomplete, but pose is already in scoring band level=%d/%d',
                                   checkpoint_id, estimate['level'], estimate['best_level'])
             else:
-                if not self.USE_WRENCH_CONTROL or not self._is_settled():
+                if not self._wrench_runtime or not self._is_settled():
                     self._wait_until_stable()
                 estimate = self._estimate_checkpoint_score(checkpoint)
 
@@ -1357,7 +1420,7 @@ class UserTemplate:
                             timeout=correction_timeout,
                             score_checkpoint=checkpoint):
                         score_retry_used += 1
-                        if not self.USE_WRENCH_CONTROL or not self._is_settled():
+                        if not self._wrench_runtime or not self._is_settled():
                             self._wait_until_stable()
                         estimate = self._estimate_checkpoint_score(checkpoint)
                         if estimate is not None:

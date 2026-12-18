@@ -13,10 +13,10 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[1/4] Python syntax check..."
-python3 -m py_compile "$PY_FILE"
+python3 -B -c "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)" "$PY_FILE" "$TMP_DIR/user_template.pyc"
 
-echo "[2/4] Python closed-loop 6-DOF safe-speed & marker-aiming check..."
-python3 - "$PY_FILE" "$ROOT_DIR" <<'PYEOF'
+echo "[2/4] Python closed-loop 6-DOF safe-speed, RTF=0.50 & marker-aiming check..."
+python3 -B - "$PY_FILE" "$ROOT_DIR" <<'PYEOF'
 import glob
 import json
 import math
@@ -28,17 +28,32 @@ import types
 py_file = sys.argv[1]
 root_dir = sys.argv[2]
 
+sim_t = [100.0]
+wall_t = [1000.0]
+class RosTime:
+    def __init__(self, sec=0.0): self._s = float(sec)
+    def to_sec(self): return self._s
+
 rospy = types.ModuleType('rospy')
-rospy.Time = type('Time', (), {'now': staticmethod(lambda: 0.0)})
+rospy.Time = type('Time', (), {'now': staticmethod(lambda: RosTime(sim_t[0]))})
 rospy.Duration = lambda d: d
+rospy.wait_for_service = lambda *a, **kw: None
 for attr in ('Publisher', 'Subscriber', 'Service', 'ServiceProxy', 'init_node',
              'set_param', 'loginfo', 'logwarn', 'logerr'):
     setattr(rospy, attr, lambda *a, **kw: None)
 rospy.is_shutdown = lambda: False
 sys.modules['rospy'] = rospy
 
+class DummyClient:
+    def get_state(self): return 3
+    def wait_for_server(self, *a): return True
+    def send_goal(self, *a): pass
+    def wait_for_result(self, *a): return True
+    def cancel_goal(self): pass
+    def get_result(self): return None
+
 actionlib = types.ModuleType('actionlib')
-actionlib.SimpleActionClient = lambda *a, **kw: None
+actionlib.SimpleActionClient = lambda *a, **kw: DummyClient()
 sys.modules['actionlib'] = actionlib
 
 def make_msg_cls(name, defaults=None):
@@ -106,6 +121,10 @@ import user_template as ut_mod
 from user_template import UserTemplate
 
 sheet_path = os.path.join(root_dir, 'share', 'logs', 'latest', 'cheat_sheet.json')
+if not os.path.exists(sheet_path):
+    candidates = sorted(glob.glob(os.path.join(root_dir, 'share', 'logs', '*', 'cheat_sheet.json')))
+    if candidates:
+        sheet_path = candidates[-1]
 if os.path.exists(sheet_path):
     with open(sheet_path) as f:
         raw = json.load(f)
@@ -137,7 +156,6 @@ else:
     }
 
 node = UserTemplate()
-sim_t = [0.0]
 dt = node.WRENCH_CONTROL_DT
 rng = random.Random(7)
 
@@ -169,7 +187,7 @@ def push_nav(noisy=True):
         nav.twist.linear.x, nav.twist.linear.y, nav.twist.linear.z = v
     nav.pose.pose.orientation.x, nav.pose.pose.orientation.y, nav.pose.pose.orientation.z, nav.pose.pose.orientation.w = q
     nav.twist.angular.x, nav.twist.angular.y, nav.twist.angular.z = o
-    nav.pose.header.stamp = sim_t[0]
+    nav.pose.header.stamp = RosTime(sim_t[0])
     nav.status.status = 2
     node._callback_navigation(nav)
 
@@ -183,49 +201,84 @@ class SimPub:
         fj = UserTemplate._fan_forces(fb, tb)
         sim.max_fan = max(sim.max_fan, max(fj))
         assert max(fj) <= node.WRENCH_FAN_TOTAL_LIMIT + 1e-9, f'Fan exceeded safe limit: {max(fj):.4f}'
-        fw = UserTemplate._rotate_vector(fb, sim.quat)
+        sim.cur_fb = fb
+        sim.cur_tb = tb
+
+sim.cur_fb = (0.0, 0.0, 0.0)
+sim.cur_tb = (0.0, 0.0, 0.0)
+
+def integrate_step(dt_wall, rtf, noisy=True):
+    dt_sim = dt_wall * rtf
+    n = max(1, int(round(dt_sim / 0.01)))
+    sub = dt_sim / n
+    for _ in range(n):
+        fw = UserTemplate._rotate_vector(sim.cur_fb, sim.quat)
         df = (0.0015 * math.sin(sim_t[0] * 0.5), 0.0015 * math.cos(sim_t[0] * 0.4), 0.0)
         for i in range(3):
-            sim.vel[i] += ((fw[i] + df[i]) / node.BODY_MASS) * dt
-            sim.pos[i] += sim.vel[i] * dt
-            sim.omega[i] += (tb[i] / node.BODY_INERTIA) * dt
+            sim.vel[i] += ((fw[i] + df[i]) / node.BODY_MASS) * sub
+            sim.pos[i] += sim.vel[i] * sub
+            sim.omega[i] += (sim.cur_tb[i] / node.BODY_INERTIA) * sub
         om = math.sqrt(sum(x * x for x in sim.omega))
         if om > 1e-12:
-            ha = om * dt * 0.5
+            ha = om * sub * 0.5
             s = math.sin(ha) / om
             dq = [sim.omega[0] * s, sim.omega[1] * s, sim.omega[2] * s, math.cos(ha)]
             sim.quat = UserTemplate._normalize_quaternion(UserTemplate._quaternion_multiply(sim.quat, dq))
+        sim_t[0] += sub
         sim.max_speed = max(sim.max_speed, math.sqrt(sum(x * x for x in sim.vel)))
         sim.max_omega = max(sim.max_omega, om)
-        sim.nav_buf = sim.nav_buf[1:] + [(sim.pos[:], sim.quat[:], sim.vel[:], sim.omega[:])]
+    sim.nav_buf = sim.nav_buf[1:] + [(sim.pos[:], sim.quat[:], sim.vel[:], sim.omega[:])]
+    push_nav(noisy=noisy)
+    wall_t[0] += dt_wall
 
 node._wrench_publisher = SimPub()
 with node._state_lock:
     node._ctl_status = 0
-    node._mission_started_at = 0.0
+    node._mission_started_at = sim_t[0]
 push_nav(noisy=False)
 
 orig_mono = ut_mod.time.monotonic
 orig_sleep = ut_mod.time.sleep
-ut_mod.time.monotonic = lambda: sim_t[0]
-def advance_sleep(sec):
-    steps = max(1, int(round(sec / dt))) if sec >= dt else 1
-    sim_t[0] += sec
-    push_nav(noisy=True)
-ut_mod.time.sleep = advance_sleep
+rtf_mode = [1.0]
+ut_mod.time.monotonic = lambda: wall_t[0]
+ut_mod.time.sleep = lambda sec: integrate_step(sec, rtf_mode[0], noisy=True)
 
 try:
     items = raw.get('checkpoints', raw.get('Checkpoints'))
     cps = [node._parse_checkpoint(c) for c in items]
-    route = node._plan_short_route(cps, raw.get('goalpoint_id'))
+    goal_id = raw.get('goalpoint_id', (raw.get('Goal') or {}).get('checkpoint_id', 12))
+    route = node._plan_short_route(cps, goal_id)
     est_route = node._estimate_route_time(route)
+    non_goal_route = [c for c in route if c['checkpoint_id'] != goal_id]
+    if any(c['checkpoint_id'] == goal_id for c in route):
+        assert route[-1]['checkpoint_id'] == goal_id, "Goal checkpoint must be last"
+    # Verify cycle optimality: total cycle time <= greedy nearest-neighbor and any 2-opt swap.
+    pool_nn = list(non_goal_route)
+    pos_nn = sim.pos[:]
+    nn_seq = []
+    while pool_nn:
+        nxt_nn = min(pool_nn, key=lambda c: UserTemplate._distance_between(pos_nn, c['position']))
+        nn_seq.append(nxt_nn)
+        pos_nn = nxt_nn['position']
+        pool_nn.remove(nxt_nn)
+    if any(c['checkpoint_id'] == goal_id for c in route):
+        nn_seq.append(route[-1])
+    est_nn = node._estimate_route_time(nn_seq)
+    assert est_route <= est_nn + 1e-6, f"Cycle slower than NN: {est_route:.1f}s vs {est_nn:.1f}s"
+    for idx in range(max(0, len(non_goal_route) - 1)):
+        swapped = list(non_goal_route)
+        swapped[idx], swapped[idx + 1] = swapped[idx + 1], swapped[idx]
+        if any(c['checkpoint_id'] == goal_id for c in route):
+            swapped.append(route[-1])
+        assert est_route <= node._estimate_route_time(swapped) + 1e-6, "Cycle not optimal vs adjacent swap"
     max_overshoot = 0.0
     worst_lv = 99
+    t0 = sim_t[0]
     for cp in route:
         init_dir = UserTemplate._unit_vector([cp['position'][i] - sim.pos[i] for i in range(3)])
         timeout = node._move_timeout_for_pose(cp['position'], node._checkpoint_route_orientation(cp))
         ok = node._move_to_checkpoint(cp, timeout)
-        assert ok, f"Checkpoint {cp['checkpoint_id']} failed (t={sim_t[0]:.1f}s)"
+        assert ok, f"Checkpoint {cp['checkpoint_id']} failed (t={sim_t[0]-t0:.1f}s)"
         assert sim.last_wrench == ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
         overshoot = max(0.0, sum((sim.pos[i] - cp['position'][i]) * init_dir[i] for i in range(3)))
         max_overshoot = max(max_overshoot, overshoot)
@@ -233,13 +286,46 @@ try:
         worst_lv = min(worst_lv, est['level'])
         assert est['level'] == est['best_level'], f"CP {cp['checkpoint_id']} sub-top level: {est}"
 
+    sim_elapsed = sim_t[0] - t0
     assert sim.max_speed <= node.LINEAR_MAX_SPEED + 0.015, f"Unsafe peak speed: {sim.max_speed:.3f}"
-    assert sim_t[0] < 290.0, f"Too slow: {sim_t[0]:.1f}s"
+    assert sim_elapsed < 290.0, f"Too slow: {sim_elapsed:.1f}s"
     print(
-        f"  PASS {len(route)} checkpoints: sim_time={sim_t[0]:.1f}s (route_est={est_route:.1f}s) | "
+        f"  PASS RTF=1.0 ({len(route)} cps): sim_time={sim_elapsed:.1f}s (route_est={est_route:.1f}s) | "
         f"max_v={sim.max_speed:.3f} m/s (cap={node.LINEAR_MAX_SPEED:.2f}) | "
         f"max_w={sim.max_omega:.3f} rad/s | max_fan={sim.max_fan:.4f} N | "
         f"max_overshoot={max_overshoot:.4f} m | min_level={worst_lv}/3"
+    )
+
+    # Full mission test under slow ARM64 Web Simulator clock (RTF=0.50: 300s mission > 300 wall s)
+    sim.pos = [0.20, 0.0, 0.0]; sim.vel = [0.0]*3; sim.quat = [0.0,0.0,0.0,1.0]; sim.omega = [0.0]*3
+    sim.nav_buf = [(sim.pos[:], sim.quat[:], sim.vel[:], sim.omega[:])] * 4
+    sim.max_speed = 0.0; sim.max_omega = 0.0; sim.max_fan = 0.0
+    sim_t[0] = 500.0; wall_t[0] = 2000.0; rtf_mode[0] = 0.50
+    push_nav(noisy=False)
+    node._wait_for_navigation = lambda: True
+    node._wait_for_server = lambda *a, **kw: True
+    node._notify_mission_start = lambda: True
+    evaluated_web = []
+    node._notify_checkpoint_passed = lambda cid: (
+        evaluated_web.append((cid, node._estimate_checkpoint_score([c for c in cps if c['checkpoint_id']==cid][0])['level'])),
+        True)[1]
+    node._notify_mission_finished = lambda: True
+    node._checkpoints = lambda: type('R', (), {'success': True, 'message': json.dumps({
+        'checkpoints': items, 'goalpoint_id': raw.get('goalpoint_id', 12)
+    })})()
+    ok_web = node._run_mission()
+    web_sim_elapsed = sim_t[0] - 500.0
+    web_wall_elapsed = wall_t[0] - 2000.0
+    assert ok_web, "Web Simulator RTF=0.50 mission failed"
+    assert len(evaluated_web) == len(cps), f"Expected all {len(cps)} cps at RTF=0.50, got {len(evaluated_web)}: {evaluated_web}"
+    assert evaluated_web[-1][0] == raw.get('goalpoint_id', evaluated_web[-1][0])
+    assert [cid for cid, _ in evaluated_web] == [c['checkpoint_id'] for c in route], (
+        f"Mission execution order mismatch: {[cid for cid, _ in evaluated_web]} vs {[c['checkpoint_id'] for c in route]}"
+    )
+    assert min(lv for _, lv in evaluated_web) == 3, f"Sub-Lv3 on RTF=0.50: {evaluated_web}"
+    print(
+        f"  PASS RTF=0.50 WebSim ({len(evaluated_web)}/{len(cps)} cps): "
+        f"sim_time={web_sim_elapsed:.1f}s (wall={web_wall_elapsed:.1f}s) | min_level=3/3"
     )
 finally:
     ut_mod.time.monotonic = orig_mono
@@ -261,7 +347,7 @@ namespace ros {
 inline void consume_args() {}
 template<typename T, typename... Args> inline void consume_args(const T&, const Args&... rest) { consume_args(rest...); }
 struct Duration { double s; Duration(double v = 0.0) : s(v) {} void sleep() const {} double toSec() const { return s; } };
-struct Time { double s = 0.0; static Time now(); bool isZero() const { return s == 0.0; } };
+struct Time { double s = 0.0; static Time now(); bool isZero() const { return s == 0.0; } double toSec() const { return s; } };
 struct WallDuration {
     double s;
     WallDuration(double v = 0.0) : s(v) {}
@@ -273,6 +359,7 @@ struct WallTime {
     WallTime(double v = 0.0) : s(v) {}
     static WallTime now();
     bool isZero() const { return s == 0.0; }
+    double toSec() const { return s; }
     WallTime operator+(const WallDuration& d) const { return WallTime(s + d.s); }
     WallDuration operator-(const WallTime& o) const { return WallDuration(s - o.s); }
     bool operator<(const WallTime& o) const { return s < o.s; }
@@ -593,7 +680,7 @@ int main() {
     node.wrench_pub_.hook = &hook;
     node.ctl_status_ = ib2_msgs::CtlStatusType::STAND_BY;
     node.have_ctl_status_ = true;
-    node.mission_started_at_ = ros::WallTime::now();
+    node.mission_started_at_sec_ = UserTemplate::nowSec();
     feed_nav();
 
     CheckpointTarget cp;
@@ -630,6 +717,23 @@ int main() {
     const CheckpointScoreEstimate est12 = node.estimateCheckpointScore(cp12);
     assert(est12.valid && est12.level == 3 && est12.best_level == 3);
 
+    // Verify C++ closed-loop cycle planner forms an unbroken loop ending at Goal (cp12).
+    CheckpointTarget cp7 = cp;
+    cp7.id = 7;
+    cp7.pose.pose.position.x = 1.40; cp7.pose.pose.position.y = -0.50; cp7.pose.pose.position.z = 0.40;
+    CheckpointTarget cp10 = cp;
+    cp10.id = 10;
+    cp10.pose.pose.position.x = 5.70; cp10.pose.pose.position.y = 0.00; cp10.pose.pose.position.z = 1.40;
+    std::vector<CheckpointTarget> route_in{cp, cp7, cp10, cp12};
+    {
+        std::lock_guard<std::mutex> lock(node.state_mutex_);
+        node.current_position_.x = 0.2; node.current_position_.y = 0.0; node.current_position_.z = 0.0;
+        node.have_navigation_ = true;
+    }
+    const std::vector<CheckpointTarget> r_cycle = node.planShortRoute(route_in, 12, false);
+    assert(r_cycle.size() == 4 && r_cycle[1].id == 10 && r_cycle[3].id == 12);
+    assert((r_cycle[0].id == 7 && r_cycle[2].id == 9) || (r_cycle[0].id == 9 && r_cycle[2].id == 7));
+
     sim.last_w.wrench.force.x = 0.04;
     platform_msgs::StopProcessingUserNode::Request req;
     platform_msgs::StopProcessingUserNode::Response resp;
@@ -646,8 +750,12 @@ g++ -std=c++11 -O2 -Wall -Wextra -fno-access-control -I"$TMP_DIR/inc" "$TMP_DIR/
 "$TMP_DIR/test_cpp"
 
 echo "[4/4] Latest simulator log summary..."
-if [[ -f "$LATEST_DIR/judge_module_logs/result.json" ]]; then
-    python3 - "$LATEST_DIR" <<'PYEOF'
+LOG_DIR="$LATEST_DIR"
+if [[ ! -f "$LOG_DIR/judge_module_logs/result.json" ]]; then
+    LOG_DIR="$(ls -1d "$ROOT_DIR"/share/logs/*/judge_module_logs/result.json 2>/dev/null | sort | tail -n 1 | xargs -r dirname | xargs -r dirname || true)"
+fi
+if [[ -n "$LOG_DIR" && -f "$LOG_DIR/judge_module_logs/result.json" ]]; then
+    python3 -B - "$LOG_DIR" <<'PYEOF'
 import json, math, os, re, sys
 latest_dir = sys.argv[1]
 res = json.load(open(os.path.join(latest_dir, 'judge_module_logs', 'result.json')))
