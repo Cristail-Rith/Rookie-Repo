@@ -54,17 +54,19 @@ const double kBodyInertia = 0.0136;
 const double kWrenchFanTotalLimit = 0.056;
 const double kWrenchFanTorqueLimit = 0.026;
 const double kWrenchControlDt = 0.04;
-const double kLinearMaxSpeed = 0.28;
-const double kLinearVelocityGain = 1.05;
-const double kLinearAccelGain = 1.80;
-const double kAngularMaxSpeed = 0.35;
-const double kAngularRateGain = 1.00;
-const double kAngularTorqueGain = 2.80;
+const double kLinearMaxSpeed = 0.20;
+const double kLinearVelocityGain = 0.90;
+const double kLinearAccelGain = 2.50;
+const double kWrenchBrakeSafety = 0.45;
+const double kWrenchNavDelayComp = 0.16;
+const double kAngularMaxSpeed = 0.32;
+const double kAngularRateGain = 1.15;
+const double kAngularTorqueGain = 2.90;
 const double kWrenchPosTol = 0.05;
 const double kWrenchAttTolDeg = 3.5;
-const double kWrenchVelTol = 0.015;
-const double kWrenchOmegaTol = 0.035;
-const double kWrenchHoldTime = 0.20;
+const double kWrenchVelTol = 0.020;
+const double kWrenchOmegaTol = 0.040;
+const double kWrenchHoldTime = 0.12;
 
 // 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
 const double kFanWp[8][6] = {
@@ -108,16 +110,16 @@ const int kMaxScoreCorrections = 1;
 const double kTransSkipThreshold = 0.03;    // m
 const double kTransAccelEff = 0.013;        // m/s^2 effective net accel
 const double kTransCruiseDist = 1.5;        // m
-const double kTransCruiseSpeed = 0.22;      // m/s
+const double kTransCruiseSpeed = 0.19;      // m/s
 const double kRotSkipThreshold = 0.02;      // rad
 const double kRotAccelEff = 0.12;           // rad/s^2 effective net alpha
 const double kRotCruiseAngle = 1.0;         // rad
-const double kRotCruiseSpeed = 0.32;        // rad/s
-const double kSettleTime = 2.6;             // s
-const double kStableLinearSpeed = 0.015;
-const double kStableAngularSpeed = 0.035;
-const double kStableHoldTime = 0.2;
-const double kStableWaitTimeout = 0.75;
+const double kRotCruiseSpeed = 0.30;        // rad/s
+const double kSettleTime = 2.2;             // s
+const double kStableLinearSpeed = 0.020;
+const double kStableAngularSpeed = 0.040;
+const double kStableHoldTime = 0.15;
+const double kStableWaitTimeout = 0.60;
 const std::size_t kExactRouteLimit = 14;  // Held-Karp is used up to this many checkpoints
 
 struct CheckpointTarget {
@@ -354,10 +356,17 @@ std::array<double, 8> fanForces(const std::array<double, 3>& force_body,
     return forces;
 }
 
-double maxAxisForce(const std::array<double, 3>& dir_body) {
-    const std::array<double, 8> forces = fanForces(dir_body, {{0.0, 0.0, 0.0}});
-    const double max_f = *std::max_element(forces.begin(), forces.end());
-    return max_f > 1e-9 ? 0.054 / max_f : 0.15;
+double availableAxisForce(const std::array<double, 3>& dir_body,
+                          const std::array<double, 8>& torque_fan_forces) {
+    const std::array<double, 8> unit_forces = fanForces(dir_body, {{0.0, 0.0, 0.0}});
+    double limit = 0.15;
+    for (int idx = 0; idx < 8; ++idx) {
+        if (unit_forces[idx] > 1e-9) {
+            const double avail = std::max(0.002, kWrenchFanTotalLimit - torque_fan_forces[idx]);
+            limit = std::min(limit, avail / unit_forces[idx]);
+        }
+    }
+    return std::max(0.01, limit);
 }
 
 double maxAxisTorque(const std::array<double, 3>& axis_body) {
@@ -519,6 +528,12 @@ private:
         have_navigation_ = true;
     }
 
+    bool isSettled() {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return have_velocity_ && linear_speed_ <= kStableLinearSpeed &&
+               angular_speed_ <= kStableAngularSpeed;
+    }
+
     bool waitUntilStable() {
         const double max_wait = std::min(kStableWaitTimeout,
                                          std::max(0.0, remainingMissionTime() - kFinishReserve));
@@ -526,12 +541,7 @@ private:
         ros::WallTime stable_since;
         bool tracking_stability = false;
         while (ros::ok() && !stop_requested_ && ros::WallTime::now() < deadline) {
-            bool stable = false;
-            {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                stable = have_velocity_ && linear_speed_ <= kStableLinearSpeed &&
-                         angular_speed_ <= kStableAngularSpeed;
-            }
+            const bool stable = isSettled();
             const ros::WallTime now = ros::WallTime::now();
             if (stable) {
                 if (!tracking_stability) {
@@ -1209,19 +1219,31 @@ private:
             ROS_WARN("Could not confirm ctl_only STAND_BY; falling back to /ctl/command");
             return kWrenchFallback;
         }
-        const geometry_msgs::Quaternion q_goal = normalizedQuaternion(aimed_orientation);
-        double pos_tol = kWrenchPosTol;
-        double att_tol_deg = kWrenchAttTolDeg;
+        const geometry_msgs::Quaternion q_goal_static = normalizedQuaternion(aimed_orientation);
+        double pos_tol = std::min(0.04, kWrenchPosTol);
+        double att_tol_deg = std::min(3.0, kWrenchAttTolDeg);
+        bool use_dynamic_marker = false;
+        geometry_msgs::Point marker_pos;
+        geometry_msgs::Quaternion ref_q = q_goal_static;
+        double cent_limit = -1.0;
+        double roll_limit = -1.0;
         if (score_checkpoint) {
             if (!score_checkpoint->distance_bands.empty()) {
-                pos_tol = std::min(pos_tol, score_checkpoint->distance_bands.front().first * 0.50);
+                pos_tol = std::min(pos_tol, score_checkpoint->distance_bands.front().first * 0.40);
             }
             if (sim_mode_ != "beginners") {
+                if (score_checkpoint->has_marker) {
+                    use_dynamic_marker = true;
+                    marker_pos = score_checkpoint->marker_position;
+                }
+                ref_q = normalizedQuaternion(score_checkpoint->pose.pose.orientation);
                 if (!score_checkpoint->centering_bands.empty()) {
-                    att_tol_deg = std::min(att_tol_deg, score_checkpoint->centering_bands.front().first * 0.40);
+                    att_tol_deg = std::min(att_tol_deg, score_checkpoint->centering_bands.front().first * 0.30);
+                    cent_limit = score_checkpoint->centering_bands.front().first * 0.50;
                 }
                 if (!score_checkpoint->roll_bands.empty()) {
-                    att_tol_deg = std::min(att_tol_deg, score_checkpoint->roll_bands.front().first * 0.40);
+                    att_tol_deg = std::min(att_tol_deg, score_checkpoint->roll_bands.front().first * 0.30);
+                    roll_limit = score_checkpoint->roll_bands.front().first * 0.50;
                 }
             }
         }
@@ -1280,31 +1302,19 @@ private:
             q_m_conj.z = -q_m.z;
             q_m_conj.w = q_m.w;
 
-            // Linear position-velocity control law: v_ref = min(v_max, sqrt(2*a*d), k_v*d)
             const double dx = target_position.x - pos.x;
             const double dy = target_position.y - pos.y;
             const double dz = target_position.z - pos.z;
             const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            std::array<double, 3> v_ref{{0.0, 0.0, 0.0}};
-            if (dist > 1e-6) {
-                const std::array<double, 3> dir_world{{dx / dist, dy / dist, dz / dist}};
-                const std::array<double, 3> dir_body = rotateVector(dir_world, q_m_conj);
-                const double a_avail = (maxAxisForce(dir_body) * 0.85) / kBodyMass;
-                const double v_speed = std::min(
-                    kLinearMaxSpeed,
-                    std::min(std::sqrt(2.0 * a_avail * dist), kLinearVelocityGain * dist));
-                v_ref[0] = v_speed * dir_world[0];
-                v_ref[1] = v_speed * dir_world[1];
-                v_ref[2] = v_speed * dir_world[2];
-            }
-            const std::array<double, 3> f_world{{
-                kLinearAccelGain * (v_ref[0] - vel.x) * kBodyMass,
-                kLinearAccelGain * (v_ref[1] - vel.y) * kBodyMass,
-                kLinearAccelGain * (v_ref[2] - vel.z) * kBodyMass
-            }};
-            std::array<double, 3> f_body = rotateVector(f_world, q_m_conj);
+            const double speed_lin = std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
 
-            // Simultaneous shortest-arc quaternion linear rate control law.
+            // Dynamically lock aim from actual pose near target to avoid 1/qw roll sensitivity.
+            const geometry_msgs::Quaternion q_goal =
+                (use_dynamic_marker && dist <= 0.15)
+                    ? markerAimedQuaternion(pos, marker_pos, true, ref_q)
+                    : q_goal_static;
+
+            // Compute attitude torque FIRST so translation knows exact remaining fan headroom.
             const double dot_q = quaternionDot(q_goal, q_m);
             geometry_msgs::Quaternion q_target = q_goal;
             if (dot_q < 0.0) {
@@ -1332,7 +1342,7 @@ private:
                 const std::array<double, 3> err_axis{{
                     -qe.x / sin_half, -qe.y / sin_half, -qe.z / sin_half
                 }};
-                const double alpha_avail = (maxAxisTorque(err_axis) * 0.85) / kBodyInertia;
+                const double alpha_avail = (maxAxisTorque(err_axis) * 0.75) / kBodyInertia;
                 const double w_speed = std::min(
                     kAngularMaxSpeed,
                     std::min(std::sqrt(2.0 * alpha_avail * theta), kAngularRateGain * theta));
@@ -1346,9 +1356,6 @@ private:
                 t_scale * (wc[1] - omega.y),
                 t_scale * (wc[2] - omega.z)
             }};
-
-            // Fan-safe proportional desaturation: reserve torque capacity, scale force
-            // so no fan exceeds kWrenchFanTotalLimit (< 0.06 N) and n_saturation never trips.
             std::array<double, 8> fj_t = fanForces({{0.0, 0.0, 0.0}}, t_body);
             const double max_fj_t = *std::max_element(fj_t.begin(), fj_t.end());
             if (max_fj_t > kWrenchFanTorqueLimit) {
@@ -1356,6 +1363,35 @@ private:
                 for (int i = 0; i < 3; ++i) t_body[i] *= ratio_t;
                 for (int i = 0; i < 8; ++i) fj_t[i] *= ratio_t;
             }
+
+            // Latency-compensated safe linear velocity-ramping using post-torque braking headroom.
+            std::array<double, 3> v_ref{{0.0, 0.0, 0.0}};
+            if (dist > 1e-6) {
+                const std::array<double, 3> dir_world{{dx / dist, dy / dist, dz / dist}};
+                const std::array<double, 3> brake_dir_world{{-dir_world[0], -dir_world[1], -dir_world[2]}};
+                const std::array<double, 3> brake_dir_body = rotateVector(brake_dir_world, q_m_conj);
+                const double a_brake =
+                    (availableAxisForce(brake_dir_body, fj_t) * kWrenchBrakeSafety) / kBodyMass;
+                const double v_along =
+                    vel.x * dir_world[0] + vel.y * dir_world[1] + vel.z * dir_world[2];
+                const double d_eff = std::max(0.0, dist - kWrenchNavDelayComp * std::max(0.0, v_along));
+                const double v_speed = std::min(
+                    kLinearMaxSpeed,
+                    std::min(std::sqrt(2.0 * a_brake * d_eff), kLinearVelocityGain * d_eff));
+                v_ref[0] = v_speed * dir_world[0];
+                v_ref[1] = v_speed * dir_world[1];
+                v_ref[2] = v_speed * dir_world[2];
+            }
+            const double accel_gain =
+                (speed_lin > kLinearMaxSpeed) ? (kLinearAccelGain * 1.4) : kLinearAccelGain;
+            const std::array<double, 3> f_world{{
+                accel_gain * (v_ref[0] - vel.x) * kBodyMass,
+                accel_gain * (v_ref[1] - vel.y) * kBodyMass,
+                accel_gain * (v_ref[2] - vel.z) * kBodyMass
+            }};
+            std::array<double, 3> f_body = rotateVector(f_world, q_m_conj);
+
+            // Scale force cleanly so no fan exceeds kWrenchFanTotalLimit (< 0.06 N).
             const std::array<double, 8> fj_tot = fanForces(f_body, t_body);
             if (*std::max_element(fj_tot.begin(), fj_tot.end()) > kWrenchFanTotalLimit) {
                 const std::array<double, 8> fj_f = fanForces(f_body, {{0.0, 0.0, 0.0}});
@@ -1373,10 +1409,28 @@ private:
             publishWrench(f_body, t_body);
 
             const double ang_deg = theta * 180.0 / pi;
-            const double speed_lin = std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
             const double speed_ang = std::sqrt(omega.x * omega.x + omega.y * omega.y + omega.z * omega.z);
+            bool in_score_band = true;
+            if (use_dynamic_marker && (cent_limit > 0.0 || roll_limit > 0.0)) {
+                const std::vector<double> view_axis = unitVector(std::vector<double>{
+                    marker_pos.x - pos.x,
+                    marker_pos.y - pos.y,
+                    marker_pos.z - pos.z
+                });
+                if (cent_limit > 0.0 &&
+                    vectorAngleDeg(rotateForward(q_m), view_axis) > cent_limit) {
+                    in_score_band = false;
+                }
+                if (in_score_band && roll_limit > 0.0) {
+                    const double roll_err = wrappedAngleDifference(
+                        twistAngleDeg(q_m, view_axis) - twistAngleDeg(ref_q, view_axis));
+                    if (roll_err > roll_limit) {
+                        in_score_band = false;
+                    }
+                }
+            }
             const ros::WallTime now = ros::WallTime::now();
-            if (dist <= pos_tol && ang_deg <= att_tol_deg &&
+            if (dist <= pos_tol && ang_deg <= att_tol_deg && in_score_band &&
                 speed_lin <= kWrenchVelTol && speed_ang <= kWrenchOmegaTol) {
                 if (!tracking_stability) {
                     stable_since = now;
@@ -1740,7 +1794,7 @@ private:
                              target.id, estimate.level, estimate.best_level);
                 }
             } else {
-                waitUntilStable();
+                if (!kUseWrenchControl || !isSettled()) waitUntilStable();
                 estimate = estimateCheckpointScore(target);
             }
 
@@ -1762,7 +1816,7 @@ private:
                                    target.marker_position, target.has_marker,
                                    correction_timeout, &target)) {
                         ++score_retry_used;
-                        waitUntilStable();
+                        if (!kUseWrenchControl || !isSettled()) waitUntilStable();
                         estimate = estimateCheckpointScore(target);
                         if (estimate.valid) {
                             ROS_INFO("Checkpoint %d after correction estimated level=%d/%d criteria={%s}",
