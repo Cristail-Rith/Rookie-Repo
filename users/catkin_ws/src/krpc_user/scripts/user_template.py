@@ -26,43 +26,44 @@ class UserTemplate:
     BODY_MASS = 3.216
     BODY_INERTIA = 0.0136
     FAN_MAX_THRUST = 0.06
-    WRENCH_FAN_TOTAL_LIMIT = 0.0595
+    WRENCH_FAN_TOTAL_LIMIT = 0.0598
     WRENCH_FAN_FAR_TORQUE_LIMIT = 0.012
     WRENCH_FAN_TORQUE_LIMIT = 0.022
-    WRENCH_FAN_CLOSE_TORQUE_LIMIT = 0.032
+    WRENCH_FAN_CLOSE_TORQUE_LIMIT = 0.036
     WRENCH_FAN_BRAKE_TORQUE_LIMIT = 0.011
     WRENCH_CONTROL_DT = 0.04
-    LINEAR_MAX_SPEED = 0.40
-    LINEAR_VELOCITY_GAIN = 3.00
-    LINEAR_ACCEL_GAIN = 4.60
-    LINEAR_BRAKE_ACCEL_GAIN = 5.80
-    WRENCH_BRAKE_SAFETY = 0.645
-    WRENCH_NAV_DELAY_COMP = 0.28
-    ANGULAR_MAX_SPEED = 0.56
-    ANGULAR_RATE_GAIN = 1.95
-    ANGULAR_TORQUE_GAIN = 3.70
-    WRENCH_ROT_LAG_COMP = 0.16
-    WRENCH_POS_TOL = 0.064
-    WRENCH_ATT_TOL_DEG = 6.4
-    WRENCH_VEL_TOL = 0.062
-    WRENCH_OMEGA_TOL = 0.080
-    WRENCH_HOLD_TIME = 0.14
-    WRENCH_FAST_HOLD_TIME = 0.08
+    LINEAR_MAX_SPEED = 0.58
+    LINEAR_VELOCITY_GAIN = 3.60
+    LINEAR_ACCEL_GAIN = 6.20
+    LINEAR_BRAKE_ACCEL_GAIN = 8.50
+    WRENCH_BRAKE_SAFETY = 0.82
+    WRENCH_NAV_DELAY_COMP = 0.18
+    ANGULAR_MAX_SPEED = 1.00
+    ANGULAR_RATE_GAIN = 2.60
+    ANGULAR_TORQUE_GAIN = 4.80
+    WRENCH_ROT_LAG_COMP = 0.13
+    WRENCH_ROT_ALPHA_FACTOR = 0.78
+    WRENCH_POS_TOL = 0.067
+    WRENCH_ATT_TOL_DEG = 6.7
+    WRENCH_VEL_TOL = 0.068
+    WRENCH_OMEGA_TOL = 0.088
+    WRENCH_HOLD_TIME = 0.10
+    WRENCH_FAST_HOLD_TIME = 0.06
     WRENCH_ROT_FAR_DIST = 0.85
     WRENCH_ROT_NEAR_DIST = 0.35
     WRENCH_ROT_FAR_SCALE = 0.12
-    WRENCH_VEL_EMA_ALPHA = 0.28
+    WRENCH_VEL_EMA_ALPHA = 0.50
     WRENCH_HOVER_KI = 0.80
     WRENCH_HOVER_INT_DIST = 0.22
     WRENCH_HOVER_INT_VEL = 0.085
     WRENCH_HOVER_INT_LIMIT = 0.020
-    WRENCH_SOFT_POS_TOL = 0.071
+    WRENCH_SOFT_POS_TOL = 0.072
     WRENCH_SOFT_PROJ_TOL = 0.080
-    WRENCH_SOFT_ANG_TOL_DEG = 7.0
-    WRENCH_SOFT_CRIT_TOL_DEG = 6.8
-    WRENCH_SOFT_VEL_TOL = 0.068
-    WRENCH_SOFT_OMEGA_TOL = 0.090
-    WRENCH_SOFT_HOLD_TIME = 0.14
+    WRENCH_SOFT_ANG_TOL_DEG = 7.1
+    WRENCH_SOFT_CRIT_TOL_DEG = 6.9
+    WRENCH_SOFT_VEL_TOL = 0.070
+    WRENCH_SOFT_OMEGA_TOL = 0.092
+    WRENCH_SOFT_HOLD_TIME = 0.10
 
     # 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
     FAN_WP = (
@@ -112,10 +113,10 @@ class UserTemplate:
     ROT_CRUISE_ANGLE = 0.9
     ROT_CRUISE_SPEED = 0.45
     ROUTE_SETTLE_TIME = 1.2
-    STABLE_LINEAR_SPEED = 0.062
-    STABLE_ANGULAR_SPEED = 0.080
-    STABLE_HOLD_TIME = 0.14
-    STABLE_WAIT_TIMEOUT = 0.45
+    STABLE_LINEAR_SPEED = 0.068
+    STABLE_ANGULAR_SPEED = 0.088
+    STABLE_HOLD_TIME = 0.10
+    STABLE_WAIT_TIMEOUT = 0.40
     READY_NAVIGATION_STATES = (
         NavigationStatus.NAV_FUSION,
         NavigationStatus.NAV_SLAM,
@@ -949,7 +950,7 @@ class UserTemplate:
         q_goal_static = self._normalize_quaternion(aimed_orientation)
         pos_tol = self.WRENCH_POS_TOL
         soft_pos_limit = max(pos_tol, self.WRENCH_SOFT_POS_TOL)
-        proj_pos_limit = max(pos_tol * 1.16, 0.074)
+        proj_pos_limit = max(pos_tol * 1.16, 0.076)
         soft_proj_limit = max(proj_pos_limit, self.WRENCH_SOFT_PROJ_TOL)
         att_tol_deg = self.WRENCH_ATT_TOL_DEG
         soft_att_tol_deg = self.WRENCH_SOFT_ANG_TOL_DEG
@@ -962,9 +963,9 @@ class UserTemplate:
         if score_checkpoint is not None:
             dist_bands = score_checkpoint.get('distance_bands') or []
             if dist_bands:
-                pos_tol = min(pos_tol, dist_bands[0][0] * 0.64)
-                soft_pos_limit = min(soft_pos_limit, dist_bands[0][0] * 0.71)
-                proj_pos_limit = min(proj_pos_limit, dist_bands[0][0] * 0.74)
+                pos_tol = min(pos_tol, dist_bands[0][0] * 0.67)
+                soft_pos_limit = min(soft_pos_limit, dist_bands[0][0] * 0.72)
+                proj_pos_limit = min(proj_pos_limit, dist_bands[0][0] * 0.76)
                 soft_proj_limit = min(soft_proj_limit, dist_bands[0][0] * 0.80)
             if self._sim_mode != 'beginners':
                 marker_pos = score_checkpoint.get('marker_position')
@@ -973,18 +974,18 @@ class UserTemplate:
                 cent_bands = score_checkpoint.get('centering_bands') or []
                 roll_bands = score_checkpoint.get('roll_bands') or []
                 if cent_bands:
-                    att_tol_deg = min(self.WRENCH_ATT_TOL_DEG, cent_bands[0][0] * 0.64)
-                    soft_att_tol_deg = min(soft_att_tol_deg, cent_bands[0][0] * 0.70)
-                    cent_limit = cent_bands[0][0] * 0.62
-                    soft_cent_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, cent_bands[0][0] * 0.68)
+                    att_tol_deg = min(self.WRENCH_ATT_TOL_DEG, cent_bands[0][0] * 0.67)
+                    soft_att_tol_deg = min(soft_att_tol_deg, cent_bands[0][0] * 0.71)
+                    cent_limit = cent_bands[0][0] * 0.65
+                    soft_cent_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, cent_bands[0][0] * 0.69)
                 if roll_bands:
                     att_tol_deg = min(
                         att_tol_deg if cent_bands else self.WRENCH_ATT_TOL_DEG,
-                        roll_bands[0][0] * 0.64,
+                        roll_bands[0][0] * 0.67,
                     )
-                    soft_att_tol_deg = min(soft_att_tol_deg, roll_bands[0][0] * 0.70)
-                    roll_limit = roll_bands[0][0] * 0.62
-                    soft_roll_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, roll_bands[0][0] * 0.68)
+                    soft_att_tol_deg = min(soft_att_tol_deg, roll_bands[0][0] * 0.71)
+                    roll_limit = roll_bands[0][0] * 0.65
+                    soft_roll_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, roll_bands[0][0] * 0.69)
 
         rospy.loginfo(
             'Moving robot to checkpoint %d via simultaneous linear /ctl/wrench (timeout=%.1f s)',
@@ -1094,7 +1095,7 @@ class UserTemplate:
                     omega_toward = -(omega[0] * err_axis[0] + omega[1] * err_axis[1] + omega[2] * err_axis[2])
                     theta_eff = max(0.0, theta - self.WRENCH_ROT_LAG_COMP * max(0.0, omega_toward))
                     alpha_avail = (self._max_axis_torque(err_axis) *
-                                   (torque_limit / 0.026) * 0.70) / self.BODY_INERTIA
+                                   (torque_limit / 0.026) * self.WRENCH_ROT_ALPHA_FACTOR) / self.BODY_INERTIA
                     w_speed = min(
                         self.ANGULAR_MAX_SPEED,
                         math.sqrt(2.0 * alpha_avail * theta_eff),
@@ -1159,7 +1160,7 @@ class UserTemplate:
 
                 accel_gain = (
                     self.LINEAR_BRAKE_ACCEL_GAIN
-                    if ((dist < 0.40 and v_along > v_speed + 0.008) or speed_lin > self.LINEAR_MAX_SPEED)
+                    if ((dist < 0.40 and v_along > v_speed + 0.006) or speed_lin > self.LINEAR_MAX_SPEED)
                     else self.LINEAR_ACCEL_GAIN
                 )
                 a_cmd = (
@@ -1190,10 +1191,10 @@ class UserTemplate:
                     if stable_since is None:
                         stable_since = now
                     fast_centered = (
-                        dist <= pos_tol * 0.68 and
-                        dist_proj <= proj_pos_limit * 0.68 and
-                        ang_deg <= att_tol_deg * 0.72 and
-                        speed_ema <= 0.042
+                        dist <= pos_tol * 0.70 and
+                        dist_proj <= proj_pos_limit * 0.70 and
+                        ang_deg <= att_tol_deg * 0.75 and
+                        speed_ema <= 0.048
                     )
                     need_hold = self.WRENCH_FAST_HOLD_TIME if fast_centered else self.WRENCH_HOLD_TIME
                     if now - stable_since >= need_hold:

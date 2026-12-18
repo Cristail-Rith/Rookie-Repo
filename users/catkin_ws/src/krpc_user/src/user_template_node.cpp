@@ -51,43 +51,44 @@ namespace {
 const bool kUseWrenchControl = true;
 const double kBodyMass = 3.216;
 const double kBodyInertia = 0.0136;
-const double kWrenchFanTotalLimit = 0.0595;
+const double kWrenchFanTotalLimit = 0.0598;
 const double kWrenchFanFarTorqueLimit = 0.012;
 const double kWrenchFanTorqueLimit = 0.022;
-const double kWrenchFanCloseTorqueLimit = 0.032;
+const double kWrenchFanCloseTorqueLimit = 0.036;
 const double kWrenchFanBrakeTorqueLimit = 0.011;
 const double kWrenchControlDt = 0.04;
-const double kLinearMaxSpeed = 0.40;
-const double kLinearVelocityGain = 3.00;
-const double kLinearAccelGain = 4.60;
-const double kLinearBrakeAccelGain = 5.80;
-const double kWrenchBrakeSafety = 0.645;
-const double kWrenchNavDelayComp = 0.28;
-const double kAngularMaxSpeed = 0.56;
-const double kAngularRateGain = 1.95;
-const double kAngularTorqueGain = 3.70;
-const double kWrenchRotLagComp = 0.16;
-const double kWrenchPosTol = 0.064;
-const double kWrenchAttTolDeg = 6.4;
-const double kWrenchVelTol = 0.062;
-const double kWrenchOmegaTol = 0.080;
-const double kWrenchHoldTime = 0.14;
-const double kWrenchFastHoldTime = 0.08;
+const double kLinearMaxSpeed = 0.58;
+const double kLinearVelocityGain = 3.60;
+const double kLinearAccelGain = 6.20;
+const double kLinearBrakeAccelGain = 8.50;
+const double kWrenchBrakeSafety = 0.82;
+const double kWrenchNavDelayComp = 0.18;
+const double kAngularMaxSpeed = 1.00;
+const double kAngularRateGain = 2.60;
+const double kAngularTorqueGain = 4.80;
+const double kWrenchRotLagComp = 0.13;
+const double kWrenchRotAlphaFactor = 0.78;
+const double kWrenchPosTol = 0.067;
+const double kWrenchAttTolDeg = 6.7;
+const double kWrenchVelTol = 0.068;
+const double kWrenchOmegaTol = 0.088;
+const double kWrenchHoldTime = 0.10;
+const double kWrenchFastHoldTime = 0.06;
 const double kWrenchRotFarDist = 0.85;
 const double kWrenchRotNearDist = 0.35;
 const double kWrenchRotFarScale = 0.12;
-const double kWrenchVelEmaAlpha = 0.28;
+const double kWrenchVelEmaAlpha = 0.50;
 const double kWrenchHoverKi = 0.80;
 const double kWrenchHoverIntDist = 0.22;
 const double kWrenchHoverIntVel = 0.085;
 const double kWrenchHoverIntLimit = 0.020;
-const double kWrenchSoftPosTol = 0.071;
+const double kWrenchSoftPosTol = 0.072;
 const double kWrenchSoftProjTol = 0.080;
-const double kWrenchSoftAngTolDeg = 7.0;
-const double kWrenchSoftCritTolDeg = 6.8;
-const double kWrenchSoftVelTol = 0.068;
-const double kWrenchSoftOmegaTol = 0.090;
-const double kWrenchSoftHoldTime = 0.14;
+const double kWrenchSoftAngTolDeg = 7.1;
+const double kWrenchSoftCritTolDeg = 6.9;
+const double kWrenchSoftVelTol = 0.070;
+const double kWrenchSoftOmegaTol = 0.092;
+const double kWrenchSoftHoldTime = 0.10;
 
 // 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
 const double kFanWp[8][6] = {
@@ -138,10 +139,10 @@ const double kRotAccelEff = 0.18;           // rad/s^2 effective net alpha
 const double kRotCruiseAngle = 0.9;         // rad
 const double kRotCruiseSpeed = 0.45;        // rad/s
 const double kSettleTime = 1.2;             // s
-const double kStableLinearSpeed = 0.062;
-const double kStableAngularSpeed = 0.080;
-const double kStableHoldTime = 0.14;
-const double kStableWaitTimeout = 0.45;
+const double kStableLinearSpeed = 0.068;
+const double kStableAngularSpeed = 0.088;
+const double kStableHoldTime = 0.10;
+const double kStableWaitTimeout = 0.40;
 const std::size_t kExactRouteLimit = 14;  // Held-Karp cycle is used up to this many checkpoints
 
 struct CheckpointTarget {
@@ -1351,7 +1352,7 @@ private:
         const geometry_msgs::Quaternion q_goal_static = normalizedQuaternion(aimed_orientation);
         double pos_tol = kWrenchPosTol;
         double soft_pos_limit = std::max(pos_tol, kWrenchSoftPosTol);
-        double proj_pos_limit = std::max(pos_tol * 1.16, 0.074);
+        double proj_pos_limit = std::max(pos_tol * 1.16, 0.076);
         double soft_proj_limit = std::max(proj_pos_limit, kWrenchSoftProjTol);
         double att_tol_deg = kWrenchAttTolDeg;
         double soft_att_tol_deg = kWrenchSoftAngTolDeg;
@@ -1364,11 +1365,11 @@ private:
         double soft_roll_limit = -1.0;
         if (score_checkpoint) {
             if (!score_checkpoint->distance_bands.empty()) {
-                pos_tol = std::min(pos_tol, score_checkpoint->distance_bands.front().first * 0.64);
+                pos_tol = std::min(pos_tol, score_checkpoint->distance_bands.front().first * 0.67);
                 soft_pos_limit = std::min(
-                    soft_pos_limit, score_checkpoint->distance_bands.front().first * 0.71);
+                    soft_pos_limit, score_checkpoint->distance_bands.front().first * 0.72);
                 proj_pos_limit = std::min(
-                    proj_pos_limit, score_checkpoint->distance_bands.front().first * 0.74);
+                    proj_pos_limit, score_checkpoint->distance_bands.front().first * 0.76);
                 soft_proj_limit = std::min(
                     soft_proj_limit, score_checkpoint->distance_bands.front().first * 0.80);
             }
@@ -1380,23 +1381,23 @@ private:
                 ref_q = normalizedQuaternion(score_checkpoint->pose.pose.orientation);
                 if (!score_checkpoint->centering_bands.empty()) {
                     att_tol_deg = std::min(
-                        kWrenchAttTolDeg, score_checkpoint->centering_bands.front().first * 0.64);
+                        kWrenchAttTolDeg, score_checkpoint->centering_bands.front().first * 0.67);
                     soft_att_tol_deg = std::min(
-                        soft_att_tol_deg, score_checkpoint->centering_bands.front().first * 0.70);
-                    cent_limit = score_checkpoint->centering_bands.front().first * 0.62;
+                        soft_att_tol_deg, score_checkpoint->centering_bands.front().first * 0.71);
+                    cent_limit = score_checkpoint->centering_bands.front().first * 0.65;
                     soft_cent_limit = std::min(
-                        kWrenchSoftCritTolDeg, score_checkpoint->centering_bands.front().first * 0.68);
+                        kWrenchSoftCritTolDeg, score_checkpoint->centering_bands.front().first * 0.69);
                 }
                 if (!score_checkpoint->roll_bands.empty()) {
                     const double base_att =
                         score_checkpoint->centering_bands.empty() ? kWrenchAttTolDeg : att_tol_deg;
                     att_tol_deg = std::min(
-                        base_att, score_checkpoint->roll_bands.front().first * 0.64);
+                        base_att, score_checkpoint->roll_bands.front().first * 0.67);
                     soft_att_tol_deg = std::min(
-                        soft_att_tol_deg, score_checkpoint->roll_bands.front().first * 0.70);
-                    roll_limit = score_checkpoint->roll_bands.front().first * 0.62;
+                        soft_att_tol_deg, score_checkpoint->roll_bands.front().first * 0.71);
+                    roll_limit = score_checkpoint->roll_bands.front().first * 0.65;
                     soft_roll_limit = std::min(
-                        kWrenchSoftCritTolDeg, score_checkpoint->roll_bands.front().first * 0.68);
+                        kWrenchSoftCritTolDeg, score_checkpoint->roll_bands.front().first * 0.69);
                 }
             }
         }
@@ -1565,7 +1566,7 @@ private:
                 const double theta_eff = std::max(
                     0.0, theta - kWrenchRotLagComp * std::max(0.0, omega_toward));
                 const double alpha_avail =
-                    (maxAxisTorque(err_axis) * (torque_limit / 0.026) * 0.70) / kBodyInertia;
+                    (maxAxisTorque(err_axis) * (torque_limit / 0.026) * kWrenchRotAlphaFactor) / kBodyInertia;
                 const double w_speed = std::min(
                     kAngularMaxSpeed,
                     std::min(std::sqrt(2.0 * alpha_avail * theta_eff), kAngularRateGain * theta_eff));
@@ -1622,7 +1623,7 @@ private:
                 int_err[2] *= 0.85;
             }
             const double accel_gain =
-                ((dist < 0.40 && v_along > v_speed + 0.008) || speed_lin > kLinearMaxSpeed)
+                ((dist < 0.40 && v_along > v_speed + 0.006) || speed_lin > kLinearMaxSpeed)
                     ? kLinearBrakeAccelGain
                     : kLinearAccelGain;
             const std::array<double, 3> f_world{{
@@ -1647,10 +1648,10 @@ private:
                     stable_since = hold_now;
                 }
                 const bool fast_centered =
-                    dist <= pos_tol * 0.68 &&
-                    dist_proj <= proj_pos_limit * 0.68 &&
-                    ang_deg <= att_tol_deg * 0.72 &&
-                    speed_ema <= 0.042;
+                    dist <= pos_tol * 0.70 &&
+                    dist_proj <= proj_pos_limit * 0.70 &&
+                    ang_deg <= att_tol_deg * 0.75 &&
+                    speed_ema <= 0.048;
                 const double need_hold = fast_centered ? kWrenchFastHoldTime : kWrenchHoldTime;
                 if (hold_now - stable_since >= need_hold) {
                     return kWrenchSuccess;
