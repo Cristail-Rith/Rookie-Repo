@@ -158,6 +158,10 @@ const double kStableAngularSpeed = 0.088;
 const double kStableHoldTime = 0.10;
 const double kStableWaitTimeout = 0.40;
 const std::size_t kExactRouteLimit = 14;  // Held-Karp cycle is used up to this many checkpoints
+const std::size_t kRouteRolloutCandidates = 10;
+const double kRouteRolloutDt = 0.035;
+const int kRouteRolloutAvailStride = 2;
+const double kRouteRolloutSwitchMargin = 0.35;
 
 struct CheckpointTarget {
     int id;
@@ -528,6 +532,801 @@ double legTime(const geometry_msgs::Point& p1, const geometry_msgs::Quaternion& 
     const double trans_time = (dist <= kTransSkipThreshold) ? 0.0 : (4.0 + dist * 13.0);
     const double rot_time = (angle <= kRotSkipThreshold) ? 0.0 : (4.2 * angle);
     return std::max(trans_time, rot_time) + 3.5;
+}
+
+// Anisotropic thrust and torque leg estimate for route candidate generation.
+double physLegTime(const geometry_msgs::Point& p1, const geometry_msgs::Quaternion& q1,
+                   const geometry_msgs::Point& p2, const geometry_msgs::Quaternion& q2) {
+    const double dist = pointDistance(p1, p2);
+    const double dot_q = quaternionDot(q1, q2);
+    const double angle = 2.0 * std::acos(std::min(1.0, std::fabs(dot_q)));
+    const double eff_dist = std::max(0.0, dist - 0.10);
+    double trans_time = 0.0;
+    if (eff_dist > 0.02 && dist > 1e-6) {
+        geometry_msgs::Quaternion q1c = q1;
+        q1c.x = -q1c.x; q1c.y = -q1c.y; q1c.z = -q1c.z;
+        geometry_msgs::Quaternion q2c = q2;
+        q2c.x = -q2c.x; q2c.y = -q2c.y; q2c.z = -q2c.z;
+        const std::array<double, 3> dw = {{
+            (p2.x - p1.x) / dist, (p2.y - p1.y) / dist, (p2.z - p1.z) / dist
+        }};
+        const std::array<double, 3> zero_t = {{0.0, 0.0, 0.0}};
+        const std::array<double, 3> dir_start = rotateVector(dw, q1c);
+        const std::array<double, 3> dir_end = rotateVector(dw, q2c);
+        const std::array<double, 3> dir_brake = {{-dir_end[0], -dir_end[1], -dir_end[2]}};
+        const double f_start = availableAxisForce(dir_start, zero_t, 1.0);
+        const double f_end = availableAxisForce(dir_end, zero_t, 1.0);
+        const double f_brake = availableAxisForce(dir_brake, zero_t, 1.0);
+        const double a_accel = (0.9313 * f_start + 0.0687 * f_end) * 1.44 / kBodyMass;
+        const double a_brake = f_brake * 0.97 / kBodyMass;
+        const double a_eff = (2.0 * a_accel * a_brake) / std::max(1e-5, a_accel + a_brake);
+        const double v_max = 0.3345;
+        const double d_ramp = (v_max * v_max) / a_eff;
+        trans_time = (eff_dist <= d_ramp)
+            ? 2.0 * std::sqrt(eff_dist / a_eff)
+            : 2.0 * std::sqrt(d_ramp / a_eff) + (eff_dist - d_ramp) / v_max;
+    }
+    double rot_time = 0.0;
+    if (angle > kRotSkipThreshold) {
+        geometry_msgs::Quaternion q_target = q2;
+        if (dot_q < 0.0) {
+            q_target.x = -q_target.x; q_target.y = -q_target.y;
+            q_target.z = -q_target.z; q_target.w = -q_target.w;
+        }
+        geometry_msgs::Quaternion qt_conj = q_target;
+        qt_conj.x = -qt_conj.x; qt_conj.y = -qt_conj.y; qt_conj.z = -qt_conj.z;
+        geometry_msgs::Quaternion qe = multiplyQuaternions(qt_conj, q1);
+        if (qe.w < 0.0) {
+            qe.x = -qe.x; qe.y = -qe.y; qe.z = -qe.z; qe.w = -qe.w;
+        }
+        const double sin_half = std::sqrt(qe.x * qe.x + qe.y * qe.y + qe.z * qe.z);
+        double tau = 0.0020;
+        if (sin_half > 1e-7) {
+            const std::array<double, 3> ax = {{-qe.x / sin_half, -qe.y / sin_half, -qe.z / sin_half}};
+            tau = maxAxisTorque(ax);
+        }
+        const double alpha = (tau / kBodyInertia) * 1.4569;
+        const double w_max = 1.10;
+        const double ang_ramp = (w_max * w_max) / std::max(1e-5, alpha);
+        rot_time = (angle <= ang_ramp)
+            ? 2.0 * std::sqrt(angle / alpha)
+            : 2.0 * std::sqrt(ang_ramp / alpha) + (angle - ang_ramp) / w_max;
+    }
+    return std::max(trans_time, rot_time) + 0.0875 * std::min(trans_time, rot_time) + 0.3312;
+}
+
+// Return visit order indices (0..count-1) via Held-Karp or greedy + 2-opt.
+std::vector<std::size_t> solveTspOrder(
+        std::size_t count,
+        const std::vector<double>& start_costs,
+        const std::vector<std::vector<double> >& leg_costs,
+        const std::vector<double>& end_costs,
+        double* out_best_cost = nullptr,
+        const std::vector<std::vector<double> >* fallback_dists = nullptr) {
+    if (count == 0) {
+        if (out_best_cost) *out_best_cost = 0.0;
+        return std::vector<std::size_t>();
+    }
+    if (count <= kExactRouteLimit) {
+        const std::size_t state_count = static_cast<std::size_t>(1) << count;
+        const double infinity = std::numeric_limits<double>::infinity();
+        std::vector<std::vector<double> > costs(state_count, std::vector<double>(count, infinity));
+        std::vector<std::vector<int> > parents(state_count, std::vector<int>(count, -1));
+        for (std::size_t index = 0; index < count; ++index) {
+            costs[static_cast<std::size_t>(1) << index][index] = start_costs[index];
+        }
+        for (std::size_t mask = 1; mask < state_count; ++mask) {
+            for (std::size_t last = 0; last < count; ++last) {
+                if (!(mask & (static_cast<std::size_t>(1) << last)) ||
+                    !std::isfinite(costs[mask][last])) {
+                    continue;
+                }
+                for (std::size_t next = 0; next < count; ++next) {
+                    const std::size_t bit = static_cast<std::size_t>(1) << next;
+                    if (mask & bit) continue;
+                    const std::size_t next_mask = mask | bit;
+                    const double candidate = costs[mask][last] + leg_costs[last][next];
+                    if (candidate < costs[next_mask][next]) {
+                        costs[next_mask][next] = candidate;
+                        parents[next_mask][next] = static_cast<int>(last);
+                    }
+                }
+            }
+        }
+        const std::size_t full_mask = state_count - 1;
+        std::size_t last = 0;
+        double best_cost = infinity;
+        for (std::size_t index = 0; index < count; ++index) {
+            const double candidate = costs[full_mask][index] + end_costs[index];
+            if (candidate < best_cost) {
+                best_cost = candidate;
+                last = index;
+            }
+        }
+        if (out_best_cost) *out_best_cost = best_cost;
+        std::vector<std::size_t> order;
+        order.reserve(count);
+        std::size_t mask = full_mask;
+        int previous = static_cast<int>(last);
+        while (previous >= 0) {
+            const std::size_t index = static_cast<std::size_t>(previous);
+            order.push_back(index);
+            previous = parents[mask][index];
+            mask ^= static_cast<std::size_t>(1) << index;
+        }
+        std::reverse(order.begin(), order.end());
+        return order;
+    }
+
+    std::vector<std::size_t> pool(count);
+    for (std::size_t i = 0; i < count; ++i) pool[i] = i;
+    std::vector<std::size_t> order;
+    order.reserve(count);
+    int last = -1;
+    while (!pool.empty()) {
+        std::size_t best_pos = 0;
+        double best_leg = std::numeric_limits<double>::max();
+        double best_fb = std::numeric_limits<double>::max();
+        for (std::size_t pos = 0; pos < pool.size(); ++pos) {
+            const std::size_t idx = pool[pos];
+            const double leg_val = (last < 0)
+                ? start_costs[idx]
+                : leg_costs[static_cast<std::size_t>(last)][idx];
+            const double fb_val = (last >= 0 && fallback_dists)
+                ? (*fallback_dists)[static_cast<std::size_t>(last)][idx]
+                : 0.0;
+            if (leg_val < best_leg ||
+                (leg_val == best_leg && (fb_val < best_fb ||
+                 (fb_val == best_fb && idx < pool[best_pos])))) {
+                best_leg = leg_val;
+                best_fb = fb_val;
+                best_pos = pos;
+            }
+        }
+        order.push_back(pool[best_pos]);
+        last = static_cast<int>(pool[best_pos]);
+        pool.erase(pool.begin() + best_pos);
+    }
+
+    const auto orderCost = [&](const std::vector<std::size_t>& seq) -> double {
+        double total = start_costs[seq.front()] + end_costs[seq.back()];
+        for (std::size_t k = 0; k + 1 < seq.size(); ++k) {
+            total += leg_costs[seq[k]][seq[k + 1]];
+        }
+        return total;
+    };
+    double best_cost = orderCost(order);
+    bool improved = true;
+    while (improved && order.size() > 2) {
+        improved = false;
+        for (std::size_t i = 0; i + 1 < order.size(); ++i) {
+            for (std::size_t j = i + 1; j < order.size(); ++j) {
+                std::vector<std::size_t> cand = order;
+                std::reverse(cand.begin() + i, cand.begin() + j + 1);
+                const double cand_cost = orderCost(cand);
+                if (cand_cost + 1e-6 < best_cost) {
+                    order = cand;
+                    best_cost = cand_cost;
+                    improved = true;
+                }
+            }
+        }
+    }
+    if (out_best_cost) *out_best_cost = best_cost;
+    return order;
+}
+
+template <typename CostFn>
+std::vector<std::size_t> buildOrderWithFn(
+        const geometry_msgs::Point& start_pos,
+        const geometry_msgs::Quaternion& start_ori,
+        const std::vector<geometry_msgs::Point>& rem_pos,
+        const std::vector<geometry_msgs::Quaternion>& rem_ori,
+        const geometry_msgs::Point* goal_pos,
+        const geometry_msgs::Quaternion* goal_ori,
+        CostFn cost_fn) {
+    const std::size_t count = rem_pos.size();
+    std::vector<double> sc(count);
+    std::vector<double> ec(count, 0.0);
+    std::vector<std::vector<double> > lc(count, std::vector<double>(count, 0.0));
+    for (std::size_t i = 0; i < count; ++i) {
+        sc[i] = cost_fn(start_pos, start_ori, rem_pos[i], rem_ori[i]);
+        if (goal_pos && goal_ori) {
+            ec[i] = cost_fn(rem_pos[i], rem_ori[i], *goal_pos, *goal_ori);
+        }
+        for (std::size_t j = 0; j < count; ++j) {
+            if (i != j) {
+                lc[i][j] = cost_fn(rem_pos[i], rem_ori[i], rem_pos[j], rem_ori[j]);
+            }
+        }
+    }
+    return solveTspOrder(count, sc, lc, ec);
+}
+
+std::vector<std::vector<std::size_t> > generateRouteCandidates(
+        const geometry_msgs::Point& start_pos,
+        const geometry_msgs::Quaternion& start_ori,
+        const std::vector<CheckpointTarget>& remaining,
+        const std::vector<geometry_msgs::Quaternion>& rem_oris,
+        const CheckpointTarget* goal,
+        const geometry_msgs::Quaternion& goal_ori,
+        const std::vector<std::size_t>& base_order,
+        std::size_t max_cands) {
+    const std::size_t count = remaining.size();
+    std::vector<geometry_msgs::Point> rem_pos(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        rem_pos[i] = remaining[i].pose.pose.position;
+    }
+    const geometry_msgs::Point* goal_pos = goal ? &goal->pose.pose.position : nullptr;
+    const geometry_msgs::Quaternion* goal_ori_ptr = goal ? &goal_ori : nullptr;
+
+    std::vector<double> p_start(count);
+    std::vector<double> p_end(count, 0.0);
+    std::vector<std::vector<double> > p_leg(count, std::vector<double>(count, 0.0));
+    for (std::size_t i = 0; i < count; ++i) {
+        p_start[i] = physLegTime(start_pos, start_ori, rem_pos[i], rem_oris[i]);
+        if (goal_pos && goal_ori_ptr) {
+            p_end[i] = physLegTime(rem_pos[i], rem_oris[i], *goal_pos, *goal_ori_ptr);
+        }
+        for (std::size_t j = 0; j < count; ++j) {
+            if (i != j) {
+                p_leg[i][j] = physLegTime(rem_pos[i], rem_oris[i], rem_pos[j], rem_oris[j]);
+            }
+        }
+    }
+    const std::vector<std::size_t> order_phys = solveTspOrder(count, p_start, p_leg, p_end);
+    const std::vector<std::size_t> order_dist = buildOrderWithFn(
+        start_pos, start_ori, rem_pos, rem_oris, goal_pos, goal_ori_ptr,
+        [](const geometry_msgs::Point& p1, const geometry_msgs::Quaternion& q1,
+           const geometry_msgs::Point& p2, const geometry_msgs::Quaternion& q2) {
+            (void)q1;
+            (void)q2;
+            return pointDistance(p1, p2);
+        });
+    const std::vector<std::size_t> order_iso = buildOrderWithFn(
+        start_pos, start_ori, rem_pos, rem_oris, goal_pos, goal_ori_ptr,
+        [](const geometry_msgs::Point& p1, const geometry_msgs::Quaternion& q1,
+           const geometry_msgs::Point& p2, const geometry_msgs::Quaternion& q2) {
+            const double dot = std::min(1.0, std::fabs(quaternionDot(q1, q2)));
+            const double ang = std::sqrt(std::max(0.0, 2.0 * std::acos(dot)));
+            return pointDistance(p1, p2) / 0.38 + 0.55 * ang;
+        });
+
+    std::vector<std::size_t> rev_base(base_order.rbegin(), base_order.rend());
+    std::vector<std::size_t> rev_phys(order_phys.rbegin(), order_phys.rend());
+    std::vector<std::vector<std::size_t> > seeds;
+    std::set<std::vector<std::size_t> > seen;
+    const std::vector<std::size_t>* seed_ptrs[6] = {
+        &base_order, &rev_base, &order_phys, &rev_phys, &order_dist, &order_iso
+    };
+    for (int k = 0; k < 6; ++k) {
+        if (seen.insert(*seed_ptrs[k]).second) {
+            seeds.push_back(*seed_ptrs[k]);
+        }
+    }
+
+    const auto scoreSeq = [&](const std::vector<std::size_t>& seq) -> double {
+        double tot = p_start[seq.front()] + p_end[seq.back()];
+        for (std::size_t k = 0; k + 1 < seq.size(); ++k) {
+            tot += p_leg[seq[k]][seq[k + 1]];
+        }
+        std::vector<geometry_msgs::Point> pts;
+        pts.reserve(seq.size() + 2);
+        pts.push_back(start_pos);
+        for (std::size_t k = 0; k < seq.size(); ++k) pts.push_back(rem_pos[seq[k]]);
+        if (goal_pos) pts.push_back(*goal_pos);
+        for (std::size_t k = 1; k + 1 < pts.size(); ++k) {
+            const double dx1 = pts[k].x - pts[k - 1].x;
+            const double dy1 = pts[k].y - pts[k - 1].y;
+            const double dz1 = pts[k].z - pts[k - 1].z;
+            const double d1 = std::sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1);
+            const double dx2 = pts[k + 1].x - pts[k].x;
+            const double dy2 = pts[k + 1].y - pts[k].y;
+            const double dz2 = pts[k + 1].z - pts[k].z;
+            const double d2 = std::sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2);
+            if (d1 > 0.05 && d2 > 0.05) {
+                const double cos_t = std::max(-1.0, std::min(1.0,
+                    (dx1 * dx2 + dy1 * dy2 + dz1 * dz2) / (d1 * d2)));
+                const double weight = std::min(1.0, d1 / 0.45) * std::min(1.0, d2 / 0.45);
+                tot += 1.8 * weight * std::max(0.0, 0.5 - 0.5 * cos_t);
+            }
+        }
+        return tot;
+    };
+
+    std::vector<std::pair<double, std::vector<std::size_t> > > neighbors;
+    const std::vector<std::size_t>* expand_ptrs[3] = {&base_order, &rev_base, &order_phys};
+    for (int b = 0; b < 3; ++b) {
+        const std::vector<std::size_t>& seed = *expand_ptrs[b];
+        const std::size_t m = seed.size();
+        for (std::size_t i = 0; i + 1 < m; ++i) {
+            for (std::size_t j = i + 1; j < m; ++j) {
+                std::vector<std::size_t> cand = seed;
+                std::reverse(cand.begin() + i, cand.begin() + j + 1);
+                if (seen.insert(cand).second) {
+                    neighbors.push_back(std::make_pair(scoreSeq(cand), cand));
+                }
+            }
+        }
+        for (std::size_t i = 0; i < m; ++i) {
+            const std::size_t item = seed[i];
+            std::vector<std::size_t> stripped;
+            stripped.reserve(m - 1);
+            for (std::size_t k = 0; k < m; ++k) {
+                if (k != i) stripped.push_back(seed[k]);
+            }
+            for (std::size_t j = 0; j < m; ++j) {
+                if (j == i) continue;
+                std::vector<std::size_t> cand;
+                cand.reserve(m);
+                for (std::size_t k = 0; k < j; ++k) cand.push_back(stripped[k]);
+                cand.push_back(item);
+                for (std::size_t k = j; k < stripped.size(); ++k) cand.push_back(stripped[k]);
+                if (seen.insert(cand).second) {
+                    neighbors.push_back(std::make_pair(scoreSeq(cand), cand));
+                }
+            }
+        }
+    }
+
+    std::sort(neighbors.begin(), neighbors.end(),
+              [](const std::pair<double, std::vector<std::size_t> >& a,
+                 const std::pair<double, std::vector<std::size_t> >& b) {
+                  return a.first < b.first;
+              });
+    for (std::size_t k = 0; k < neighbors.size() && seeds.size() < max_cands; ++k) {
+        seeds.push_back(neighbors[k].second);
+    }
+    if (seeds.size() > max_cands) seeds.resize(max_cands);
+    return seeds;
+}
+
+struct RolloutNavState {
+    double px, py, pz;
+    double qx, qy, qz, qw;
+    double vx, vy, vz;
+    double ox, oy, oz;
+};
+
+void spanMinMax(const std::array<double, 8>& v, double* out_min, double* out_max) {
+    double mn = v[0];
+    double mx = v[0];
+    for (int i = 1; i < 8; ++i) {
+        if (v[i] < mn) mn = v[i];
+        if (v[i] > mx) mx = v[i];
+    }
+    *out_min = mn;
+    *out_max = mx;
+}
+
+std::array<double, 8> fanForceVec(double f0, double f1, double f2) {
+    std::array<double, 8> fl = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+    const double wf0 = kFanWp[4][0];
+    const double wf1 = kFanWp[1][1];
+    const double wf2 = kFanWp[2][2];
+    if (f0 > 0.0) {
+        const double v = wf0 * f0; fl[4] += v; fl[5] += v; fl[6] += v; fl[7] += v;
+    } else if (f0 < 0.0) {
+        const double v = -wf0 * f0; fl[0] += v; fl[1] += v; fl[2] += v; fl[3] += v;
+    }
+    if (f1 > 0.0) {
+        const double v = wf1 * f1; fl[1] += v; fl[2] += v; fl[6] += v; fl[7] += v;
+    } else if (f1 < 0.0) {
+        const double v = -wf1 * f1; fl[0] += v; fl[3] += v; fl[4] += v; fl[5] += v;
+    }
+    if (f2 > 0.0) {
+        const double v = wf2 * f2; fl[2] += v; fl[3] += v; fl[4] += v; fl[7] += v;
+    } else if (f2 < 0.0) {
+        const double v = -wf2 * f2; fl[0] += v; fl[1] += v; fl[5] += v; fl[6] += v;
+    }
+    return fl;
+}
+
+std::array<double, 8> fanTorqueVec(double t0, double t1, double t2) {
+    std::array<double, 8> fl = {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+    const double wt0 = kFanWp[1][3];
+    const double wt1 = kFanWp[2][4];
+    const double wt2 = kFanWp[0][5];
+    if (t0 > 0.0) {
+        const double v = wt0 * t0; fl[1] += v; fl[3] += v; fl[4] += v; fl[6] += v;
+    } else if (t0 < 0.0) {
+        const double v = -wt0 * t0; fl[0] += v; fl[2] += v; fl[5] += v; fl[7] += v;
+    }
+    if (t1 > 0.0) {
+        const double v = wt1 * t1; fl[2] += v; fl[3] += v; fl[5] += v; fl[6] += v;
+    } else if (t1 < 0.0) {
+        const double v = -wt1 * t1; fl[0] += v; fl[1] += v; fl[4] += v; fl[7] += v;
+    }
+    if (t2 > 0.0) {
+        const double v = wt2 * t2; fl[0] += v; fl[3] += v; fl[6] += v; fl[7] += v;
+    } else if (t2 < 0.0) {
+        const double v = -wt2 * t2; fl[1] += v; fl[2] += v; fl[4] += v; fl[5] += v;
+    }
+    return fl;
+}
+
+double bisectFanSpan(const std::array<double, 8>& a, const std::array<double, 8>& c,
+                     double ra, double rc, double upper) {
+    double lo = std::max(0.0, std::min(upper, (kWrenchFanTotalLimit - rc) / ra));
+    double hi = std::min(upper, (kWrenchFanTotalLimit + rc) / ra);
+    for (int iter = 0; iter < 6; ++iter) {
+        const double m = 0.5 * (lo + hi);
+        std::array<double, 8> x;
+        for (int i = 0; i < 8; ++i) x[i] = a[i] * m + c[i];
+        double mn = 0.0, mx = 0.0;
+        spanMinMax(x, &mn, &mx);
+        if ((mx - mn) <= kWrenchFanTotalLimit) lo = m;
+        else hi = m;
+    }
+    return lo;
+}
+
+double availForceFast(double d0, double d1, double d2, const std::array<double, 8>& b, double hs) {
+    const std::array<double, 8> a = fanForceVec(d0, d1, d2);
+    double amn = 0.0, amx = 0.0;
+    spanMinMax(a, &amn, &amx);
+    const double ra = amx - amn;
+    if (ra < 1e-12) return 0.19;
+    std::array<double, 8> c;
+    for (int i = 0; i < 8; ++i) c[i] = b[i] * hs;
+    double cmn = 0.0, cmx = 0.0;
+    spanMinMax(c, &cmn, &cmx);
+    const double lo = bisectFanSpan(a, c, ra, cmx - cmn, 0.19);
+    return (lo > 0.01) ? lo : 0.01;
+}
+
+std::array<double, 3> scaleForceFast(double f0, double f1, double f2,
+                                     const std::array<double, 8>& b, double rb) {
+    const std::array<double, 8> a = fanForceVec(f0, f1, f2);
+    std::array<double, 8> x;
+    for (int i = 0; i < 8; ++i) x[i] = a[i] + b[i];
+    double xmn = 0.0, xmx = 0.0;
+    spanMinMax(x, &xmn, &xmx);
+    if ((xmx - xmn) <= kWrenchFanTotalLimit) return {{f0, f1, f2}};
+    if (rb >= kWrenchFanTotalLimit) return {{0.0, 0.0, 0.0}};
+    double amn = 0.0, amx = 0.0;
+    spanMinMax(a, &amn, &amx);
+    const double ra = amx - amn;
+    if (ra < 1e-12) return {{f0, f1, f2}};
+    const double lo = bisectFanSpan(a, b, ra, rb, 1.0);
+    return {{f0 * lo, f1 * lo, f2 * lo}};
+}
+
+// Fast 6-DOF closed-loop controller rollout capturing carryover and fan coupling.
+double fastSimulateRoute(
+        const geometry_msgs::Point& start_pos,
+        const geometry_msgs::Quaternion& start_ori,
+        const std::vector<CheckpointTarget>& route_items,
+        const std::vector<geometry_msgs::Quaternion>& route_oris,
+        const std::string& sim_mode,
+        double cutoff = std::numeric_limits<double>::infinity()) {
+    const double step_dt = kRouteRolloutDt;
+    const int avail_stride = kRouteRolloutAvailStride;
+    double pos0 = start_pos.x, pos1 = start_pos.y, pos2 = start_pos.z;
+    double v0 = 0.0, v1 = 0.0, v2 = 0.0;
+    const geometry_msgs::Quaternion qn = normalizedQuaternion(start_ori);
+    double q0 = qn.x, q1 = qn.y, q2 = qn.z, q3 = qn.w;
+    double o0 = 0.0, o1 = 0.0, o2 = 0.0;
+
+    const std::size_t delay_n = static_cast<std::size_t>(std::max(1L, std::lround(0.10 / step_dt)));
+    const RolloutNavState init_nav = {pos0, pos1, pos2, q0, q1, q2, q3, v0, v1, v2, o0, o1, o2};
+    std::vector<RolloutNavState> ring(delay_n, init_nav);
+    std::size_t ring_i = 0;
+
+    const double inv_m = 1.0 / kBodyMass;
+    const double inv_i = 1.0 / kBodyInertia;
+    const double a_act = 1.0 - std::pow(0.5, step_dt / 0.01);
+    double cfb0 = 0.0, cfb1 = 0.0, cfb2 = 0.0;
+    double ctb0 = 0.0, ctb1 = 0.0, ctb2 = 0.0;
+
+    const double k_dt = step_dt / kWrenchControlDt;
+    const double ve_a = 1.0 - std::pow(1.0 - kWrenchVelEmaAlpha, k_dt);
+    const double ve_keep = 1.0 - ve_a;
+    const double av_up_a = 1.0 - std::pow(1.0 - kWrenchAvailUpAlpha, k_dt);
+    const double av_up_keep = 1.0 - av_up_a;
+    const double ie_decay = std::pow(0.85, k_dt);
+    const double mx_i = kWrenchHoverIntLimit / std::max(1e-6, kWrenchHoverKi);
+    const double ts_k = kAngularTorqueGain * kBodyInertia;
+    const double rad2deg = 180.0 / std::acos(-1.0);
+
+    double total_t = 0.0;
+    for (std::size_t cp_idx = 0; cp_idx < route_items.size(); ++cp_idx) {
+        const CheckpointTarget& cp = route_items[cp_idx];
+        const double tx = cp.pose.pose.position.x;
+        const double ty = cp.pose.pose.position.y;
+        const double tz = cp.pose.pose.position.z;
+        const geometry_msgs::Quaternion& qg = route_oris[cp_idx];
+        const double qg0 = qg.x, qg1 = qg.y, qg2 = qg.z, qg3 = qg.w;
+        const double db0 = cp.distance_bands.empty() ? 0.10 : cp.distance_bands.front().first;
+        const double pos_tol = std::min(kWrenchPosTol, db0 * 0.68);
+        const double proj_lim = std::min(std::max(kWrenchPosTol * 1.16, 0.076), db0 * 0.76);
+        double att_tol = kWrenchAttTolDeg;
+        if (sim_mode != "beginners") {
+            if (!cp.centering_bands.empty()) {
+                att_tol = std::min(att_tol, cp.centering_bands.front().first * 0.68);
+            }
+            if (!cp.roll_bands.empty()) {
+                att_tol = std::min(att_tol, cp.roll_bands.front().first * 0.68);
+            }
+        }
+
+        double ve0 = 0.0, ve1 = 0.0, ve2 = 0.0;
+        bool have_ve = false;
+        bool have_filt = false;
+        double filt_avail = 0.0;
+        double last_ra = 0.09;
+        double pfb0 = 0.0, pfb1 = 0.0, pfb2 = 0.0;
+        double ptb0 = 0.0, ptb1 = 0.0, ptb2 = 0.0;
+        double ie0 = 0.0, ie1 = 0.0, ie2 = 0.0;
+        double stable_t = -1.0;
+        double el = 0.0;
+        int tick = 0;
+        bool reached = false;
+        while (el < 65.0) {
+            if (total_t + el >= cutoff + 0.05) {
+                return cutoff + 1.0;
+            }
+            const RolloutNavState& m = ring[ring_i];
+            const double dx = tx - m.px;
+            const double dy = ty - m.py;
+            const double dz = tz - m.pz;
+            const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!have_ve) {
+                ve0 = m.vx; ve1 = m.vy; ve2 = m.vz;
+                have_ve = true;
+            } else {
+                ve0 = ve_keep * ve0 + ve_a * m.vx;
+                ve1 = ve_keep * ve1 + ve_a * m.vy;
+                ve2 = ve_keep * ve2 + ve_a * m.vz;
+            }
+            const double sp_ema = std::sqrt(ve0 * ve0 + ve1 * ve1 + ve2 * ve2);
+            const double dot_q = qg0 * m.qx + qg1 * m.qy + qg2 * m.qz + qg3 * m.qw;
+            const double sgn = (dot_q < 0.0) ? -1.0 : 1.0;
+            const double qt0 = sgn * qg0, qt1 = sgn * qg1, qt2 = sgn * qg2, qt3 = sgn * qg3;
+            const double qc0 = -qt0, qc1 = -qt1, qc2 = -qt2, qc3 = qt3;
+            double qe0 = qc3 * m.qx + qc0 * m.qw + qc1 * m.qz - qc2 * m.qy;
+            double qe1 = qc3 * m.qy - qc0 * m.qz + qc1 * m.qw + qc2 * m.qx;
+            double qe2 = qc3 * m.qz + qc0 * m.qy - qc1 * m.qx + qc2 * m.qw;
+            double qe3 = qc3 * m.qw - qc0 * m.qx - qc1 * m.qy - qc2 * m.qz;
+            if (qe3 < 0.0) {
+                qe0 = -qe0; qe1 = -qe1; qe2 = -qe2; qe3 = -qe3;
+            }
+            const double sh = std::sqrt(qe0 * qe0 + qe1 * qe1 + qe2 * qe2);
+            const double theta = 2.0 * std::atan2(sh, qe3);
+            const double ang_deg = theta * rad2deg;
+            const double sp_ang = std::sqrt(m.ox * m.ox + m.oy * m.oy + m.oz * m.oz);
+            double dw0 = 0.0, dw1 = 0.0, dw2 = 0.0, va = 0.0;
+            if (dist > 1e-6) {
+                dw0 = dx / dist; dw1 = dy / dist; dw2 = dz / dist;
+                va = ve0 * dw0 + ve1 * dw1 + ve2 * dw2;
+            }
+
+            const double pdx = (m.px + ve0 * kWrenchNavDelayComp) - tx;
+            const double pdy = (m.py + ve1 * kWrenchNavDelayComp) - ty;
+            const double pdz = (m.pz + ve2 * kWrenchNavDelayComp) - tz;
+            const double d_proj = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
+            double hold_u = 0.0;
+            if (dist <= pos_tol && d_proj <= proj_lim && ang_deg <= att_tol &&
+                sp_ema <= kWrenchVelTol && sp_ang <= kWrenchOmegaTol) {
+                if (stable_t < 0.0) stable_t = el;
+                const bool fast_c = (dist <= pos_tol * 0.72 && d_proj <= proj_lim * 0.72 &&
+                                     ang_deg <= att_tol * 0.75 && sp_ema <= kWrenchFastVelTol);
+                const double need_h = fast_c ? kWrenchFastHoldTime : kWrenchHoldTime;
+                if (el - stable_t >= need_h) {
+                    total_t += el;
+                    reached = true;
+                    break;
+                }
+                hold_u = std::min(1.0, (el - stable_t + step_dt) / need_h);
+            } else {
+                stable_t = -1.0;
+            }
+
+            const double s_far = smoothstep(0.40, 0.70, dist) * (1.0 - smoothstep(120.0, 150.0, ang_deg));
+            const double stb = (1.0 - smoothstep(0.030, 0.065, sp_ema)) *
+                               (1.0 - smoothstep(0.025, 0.055, std::max(0.0, va)));
+            const double s_close = (1.0 - smoothstep(0.08, 0.22, dist)) * stb;
+            double base_tl = kWrenchFanTorqueLimit +
+                             (kWrenchFanCloseTorqueLimit - kWrenchFanTorqueLimit) * s_close;
+            base_tl += (kWrenchFanFarTorqueLimit - base_tl) * s_far;
+            const double t_tr_e = 2.0 * std::sqrt(std::max(0.02, dist) / 0.030);
+            const double t_rot_e = theta / 0.38 + 0.6;
+            const double urg = smoothstep(0.75, 1.25, t_rot_e / std::max(0.4, t_tr_e)) *
+                               smoothstep(15.0, 50.0, ang_deg);
+            const double nbr = smoothstep(0.45, 0.75, dist) *
+                               (1.0 - smoothstep(0.12, 0.20, std::max(0.0, va)));
+            const double boost_e = urg * std::max(stb, nbr);
+            if (kWrenchFanRotBoostTorqueLimit > base_tl) {
+                base_tl += (kWrenchFanRotBoostTorqueLimit - base_tl) * boost_e;
+            }
+            const double s_brk = (1.0 - smoothstep(0.24, 0.42, dist)) * smoothstep(0.08, 0.15, dist) *
+                                 smoothstep(0.03, 0.075, va) * (1.0 - smoothstep(6.0, 18.0, ang_deg));
+            const double tl = base_tl + (kWrenchFanBrakeTorqueLimit - base_tl) * s_brk;
+            const double t_slew = kWrenchTorqueSlew + (kWrenchCloseTorqueSlew - kWrenchTorqueSlew) * s_close;
+
+            double wc0 = 0.0, wc1 = 0.0, wc2 = 0.0;
+            if (sh > 1e-7) {
+                const double ea0 = -qe0 / sh, ea1 = -qe1 / sh, ea2 = -qe2 / sh;
+                const double ow = -(m.ox * ea0 + m.oy * ea1 + m.oz * ea2);
+                const double te = std::max(0.0, theta - kWrenchRotLagComp * std::max(0.0, ow));
+                const std::array<double, 8> ev = fanTorqueVec(ea0, ea1, ea2);
+                double emn = 0.0, emx = 0.0;
+                spanMinMax(ev, &emn, &emx);
+                const double mt = emx - emn;
+                const double max_tau = (mt > 1e-9) ? (0.026 / mt) : 0.005;
+                const double aa = (max_tau * (tl / 0.026) * kWrenchRotAlphaFactor) * inv_i;
+                const double ws = std::min(kAngularMaxSpeed,
+                                           std::min(std::sqrt(2.0 * aa * te), kAngularRateGain * te));
+                wc0 = ws * ea0; wc1 = ws * ea1; wc2 = ws * ea2;
+            }
+            double tb0 = ts_k * (wc0 - m.ox);
+            double tb1 = ts_k * (wc1 - m.oy);
+            double tb2 = ts_k * (wc2 - m.oz);
+            {
+                const std::array<double, 8> tf = fanTorqueVec(tb0, tb1, tb2);
+                double mn = 0.0, mx = 0.0;
+                spanMinMax(tf, &mn, &mx);
+                const double mft_raw = mx - mn;
+                if (mft_raw > tl && mft_raw > 1e-12) {
+                    const double r = tl / mft_raw;
+                    tb0 *= r; tb1 *= r; tb2 *= r;
+                }
+            }
+            const double md = t_slew * step_dt;
+            const double dt0 = tb0 - ptb0, dt1 = tb1 - ptb1, dt2 = tb2 - ptb2;
+            const double dn = std::sqrt(dt0 * dt0 + dt1 * dt1 + dt2 * dt2);
+            if (dn > md && dn > 1e-12) {
+                const double r = md / dn;
+                tb0 = ptb0 + dt0 * r; tb1 = ptb1 + dt1 * r; tb2 = ptb2 + dt2 * r;
+            }
+            std::array<double, 8> b = fanTorqueVec(tb0, tb1, tb2);
+            double bmn = 0.0, bmx = 0.0;
+            spanMinMax(b, &bmn, &bmx);
+            double mft = bmx - bmn;
+            if (mft > tl && mft > 1e-12) {
+                const double r = tl / mft;
+                tb0 *= r; tb1 *= r; tb2 *= r;
+                b = fanTorqueVec(tb0, tb1, tb2);
+                mft = tl;
+            }
+
+            double vs = 0.0, vr0 = 0.0, vr1 = 0.0, vr2 = 0.0;
+            if (dist > 1e-6) {
+                if ((tick % avail_stride) == 0 || !have_filt) {
+                    const double bdw0 = -dw0, bdw1 = -dw1, bdw2 = -dw2;
+                    double ix = m.qw * bdw0 - m.qy * bdw2 + m.qz * bdw1;
+                    double iy = m.qw * bdw1 + m.qx * bdw2 - m.qz * bdw0;
+                    double iz = m.qw * bdw2 - m.qx * bdw1 + m.qy * bdw0;
+                    double iw = m.qx * bdw0 + m.qy * bdw1 + m.qz * bdw2;
+                    const double bdb0 = ix * m.qw + iw * m.qx + iy * m.qz - iz * m.qy;
+                    const double bdb1 = iy * m.qw + iw * m.qy + iz * m.qx - ix * m.qz;
+                    const double bdb2 = iz * m.qw + iw * m.qz + ix * m.qy - iy * m.qx;
+                    ix = qt3 * bdw0 - qt1 * bdw2 + qt2 * bdw1;
+                    iy = qt3 * bdw1 + qt0 * bdw2 - qt2 * bdw0;
+                    iz = qt3 * bdw2 - qt0 * bdw1 + qt1 * bdw0;
+                    iw = qt0 * bdw0 + qt1 * bdw1 + qt2 * bdw2;
+                    const double bdt0 = ix * qt3 + iw * qt0 + iy * qt2 - iz * qt1;
+                    const double bdt1 = iy * qt3 + iw * qt1 + iz * qt0 - ix * qt2;
+                    const double bdt2 = iz * qt3 + iw * qt2 + ix * qt1 - iy * qt0;
+                    const double sd = smoothstep(kWrenchRotNearDist, kWrenchRotFarDist, dist);
+                    const double ns = 1.0 - (1.0 - kWrenchRotFarScale) * sd;
+                    const double rn = std::max(smoothstep(5.0, 16.0, ang_deg),
+                                               smoothstep(0.04, 0.10, sp_ang));
+                    const double nr = (1.0 - smoothstep(0.30, 0.55, dist)) * rn;
+                    const double rhs = ns + (1.0 - ns) * nr;
+                    last_ra = std::min(availForceFast(bdb0, bdb1, bdb2, b, rhs),
+                                       availForceFast(bdt0, bdt1, bdt2, b, rhs));
+                }
+                const double ra = last_ra;
+                if (!have_filt || ra < filt_avail) {
+                    filt_avail = ra;
+                    have_filt = true;
+                } else {
+                    filt_avail = av_up_keep * filt_avail + av_up_a * ra;
+                }
+                const double st = std::max(smoothstep(8.0, 25.0, ang_deg),
+                                           smoothstep(0.08, 0.25, sp_ang));
+                const double es = kWrenchBrakeSafety + (kWrenchRotBrakeSafety - kWrenchBrakeSafety) * st;
+                const double ed = kWrenchNavDelayComp +
+                                  (kWrenchRotNavDelayComp - kWrenchNavDelayComp) * st;
+                const double ab = (filt_avail * es) * inv_m;
+                const double de = std::max(0.0, dist - ed * std::max(0.0, va));
+                vs = std::min(kLinearMaxSpeed,
+                              std::min(std::sqrt(2.0 * ab * de), kLinearVelocityGain * de));
+                if (el < kWrenchStartRampTime) {
+                    const double vai = std::max(0.0, va);
+                    vs = vai + (vs - vai) * smoothstep(0.0, kWrenchStartRampTime, el);
+                }
+                vr0 = vs * dw0; vr1 = vs * dw1; vr2 = vs * dw2;
+            }
+
+            if (dist < kWrenchHoverIntDist && sp_ema < kWrenchHoverIntVel) {
+                ie0 = std::max(-mx_i, std::min(mx_i, ie0 + dx * step_dt));
+                ie1 = std::max(-mx_i, std::min(mx_i, ie1 + dy * step_dt));
+                ie2 = std::max(-mx_i, std::min(mx_i, ie2 + dz * step_dt));
+            } else {
+                ie0 *= ie_decay; ie1 *= ie_decay; ie2 *= ie_decay;
+            }
+            const double nbz = 1.0 - smoothstep(0.32, 0.50, dist);
+            const double ov = smoothstep(-0.006, 0.020, va - vs);
+            const double ovm = smoothstep(kLinearMaxSpeed - 0.015, kLinearMaxSpeed + 0.015, sp_ema);
+            const double sbr = std::max(nbz * ov, ovm);
+            double ag = kLinearAccelGain + (kLinearBrakeAccelGain - kLinearAccelGain) * sbr;
+            const double stm = (1.0 - smoothstep(0.010, kWrenchTermGainDist, dist)) *
+                               (1.0 - smoothstep(0.025, 0.065, sp_ema));
+            ag += (kWrenchTermAccelGain - ag) * stm;
+            const double fw0 = ag * (vr0 - ve0) * kBodyMass + kWrenchHoverKi * ie0;
+            const double fw1 = ag * (vr1 - ve1) * kBodyMass + kWrenchHoverKi * ie1;
+            const double fw2 = ag * (vr2 - ve2) * kBodyMass + kWrenchHoverKi * ie2;
+            double ix = m.qw * fw0 - m.qy * fw2 + m.qz * fw1;
+            double iy = m.qw * fw1 + m.qx * fw2 - m.qz * fw0;
+            double iz = m.qw * fw2 - m.qx * fw1 + m.qy * fw0;
+            double iw = m.qx * fw0 + m.qy * fw1 + m.qz * fw2;
+            std::array<double, 3> fb = scaleForceFast(
+                ix * m.qw + iw * m.qx + iy * m.qz - iz * m.qy,
+                iy * m.qw + iw * m.qy + iz * m.qx - ix * m.qz,
+                iz * m.qw + iw * m.qz + ix * m.qy - iy * m.qx,
+                b, mft);
+
+            const double sbl = (1.0 - smoothstep(0.45, 0.70, dist)) *
+                               smoothstep(-0.005, 0.025, va - vs);
+            const double alpf = kWrenchForceLpfAccel +
+                                (kWrenchForceLpfBrake - kWrenchForceLpfAccel) * sbl;
+            fb[0] = (1.0 - alpf) * pfb0 + alpf * fb[0];
+            fb[1] = (1.0 - alpf) * pfb1 + alpf * fb[1];
+            fb[2] = (1.0 - alpf) * pfb2 + alpf * fb[2];
+            const double sr = (kWrenchForceSlewAccel +
+                               (kWrenchForceSlewBrake - kWrenchForceSlewAccel) * sbl) * step_dt;
+            const double df0 = fb[0] - pfb0, df1 = fb[1] - pfb1, df2 = fb[2] - pfb2;
+            const double dfn = std::sqrt(df0 * df0 + df1 * df1 + df2 * df2);
+            if (dfn > sr && dfn > 1e-12) {
+                const double r = sr / dfn;
+                fb[0] = pfb0 + df0 * r; fb[1] = pfb1 + df1 * r; fb[2] = pfb2 + df2 * r;
+            }
+            fb = scaleForceFast(fb[0], fb[1], fb[2], b, mft);
+
+            if (hold_u > 0.0) {
+                const double ease = 1.0 - 0.80 * (hold_u * hold_u * (3.0 - 2.0 * hold_u));
+                fb[0] *= ease; fb[1] *= ease; fb[2] *= ease;
+                tb0 *= ease; tb1 *= ease; tb2 *= ease;
+            }
+            pfb0 = fb[0]; pfb1 = fb[1]; pfb2 = fb[2];
+            ptb0 = tb0; ptb1 = tb1; ptb2 = tb2;
+
+            cfb0 += a_act * (fb[0] - cfb0); cfb1 += a_act * (fb[1] - cfb1); cfb2 += a_act * (fb[2] - cfb2);
+            ctb0 += a_act * (tb0 - ctb0); ctb1 += a_act * (tb1 - ctb1); ctb2 += a_act * (tb2 - ctb2);
+            ix = q3 * cfb0 + q1 * cfb2 - q2 * cfb1;
+            iy = q3 * cfb1 - q0 * cfb2 + q2 * cfb0;
+            iz = q3 * cfb2 + q0 * cfb1 - q1 * cfb0;
+            iw = -q0 * cfb0 - q1 * cfb1 - q2 * cfb2;
+            const double fx = ix * q3 - iw * q0 - iy * q2 + iz * q1;
+            const double fy = iy * q3 - iw * q1 - iz * q0 + ix * q2;
+            const double fz = iz * q3 - iw * q2 - ix * q1 + iy * q0;
+            v0 += fx * inv_m * step_dt; v1 += fy * inv_m * step_dt; v2 += fz * inv_m * step_dt;
+            pos0 += v0 * step_dt; pos1 += v1 * step_dt; pos2 += v2 * step_dt;
+            o0 += ctb0 * inv_i * step_dt; o1 += ctb1 * inv_i * step_dt; o2 += ctb2 * inv_i * step_dt;
+            const double om = std::sqrt(o0 * o0 + o1 * o1 + o2 * o2);
+            if (om > 1e-12) {
+                const double ha = om * step_dt * 0.5;
+                const double s = std::sin(ha) / om;
+                const double dqx = o0 * s, dqy = o1 * s, dqz = o2 * s, dqw = std::cos(ha);
+                const double nq0 = q3 * dqx + q0 * dqw + q1 * dqz - q2 * dqy;
+                const double nq1 = q3 * dqy - q0 * dqz + q1 * dqw + q2 * dqx;
+                const double nq2 = q3 * dqz + q0 * dqy - q1 * dqx + q2 * dqw;
+                const double nq3 = q3 * dqw - q0 * dqx - q1 * dqy - q2 * dqz;
+                const double qn_d = std::sqrt(nq0 * nq0 + nq1 * nq1 + nq2 * nq2 + nq3 * nq3);
+                q0 = nq0 / qn_d; q1 = nq1 / qn_d; q2 = nq2 / qn_d; q3 = nq3 / qn_d;
+            }
+            el += step_dt;
+            tick += 1;
+            const RolloutNavState cur_nav = {pos0, pos1, pos2, q0, q1, q2, q3, v0, v1, v2, o0, o1, o2};
+            ring[ring_i] = cur_nav;
+            ring_i = (ring_i + 1) % delay_n;
+        }
+        if (!reached) return 999.0;
+        if (total_t >= cutoff) return cutoff + 1.0;
+    }
+    return total_t;
 }
 }  // namespace
 
@@ -957,141 +1756,111 @@ private:
         } else if (!have_navigation) {
             ROS_WARN("Navigation pose not ready; visiting checkpoints by ID");
             route = remaining;  // already sorted by ID
-        } else if (remaining.size() <= kExactRouteLimit) {
-            // Exact shortest closed-loop cycle starting at current pose and ending at Goal (Held-Karp).
+        } else {
             const std::size_t count = remaining.size();
-            const std::size_t state_count = static_cast<std::size_t>(1) << count;
-            const double infinity = std::numeric_limits<double>::infinity();
-
             std::vector<geometry_msgs::Quaternion> route_orientation(count);
+            std::vector<double> start_costs(count);
+            std::vector<double> end_costs(count, 0.0);
             std::vector<std::vector<double> > leg(count, std::vector<double>(count, 0.0));
+            const geometry_msgs::Quaternion goal_orientation =
+                has_goal ? checkpointRouteOrientation(*goal_it) : geometry_msgs::Quaternion();
             for (std::size_t a = 0; a < count; ++a) {
                 route_orientation[a] = checkpointRouteOrientation(remaining[a]);
+            }
+            for (std::size_t a = 0; a < count; ++a) {
+                start_costs[a] = legTime(position, orientation,
+                                         remaining[a].pose.pose.position,
+                                         route_orientation[a],
+                                         wrench_runtime_);
+                if (has_goal) {
+                    end_costs[a] = legTime(remaining[a].pose.pose.position,
+                                           route_orientation[a],
+                                           goal_it->pose.pose.position,
+                                           goal_orientation,
+                                           wrench_runtime_);
+                }
                 for (std::size_t b = 0; b < count; ++b) {
-                    leg[a][b] = legTime(remaining[a].pose.pose.position,
-                                        route_orientation[a],
-                                        remaining[b].pose.pose.position,
-                                        checkpointRouteOrientation(remaining[b]),
-                                        wrench_runtime_);
+                    if (a != b) {
+                        leg[a][b] = legTime(remaining[a].pose.pose.position,
+                                            route_orientation[a],
+                                            remaining[b].pose.pose.position,
+                                            route_orientation[b],
+                                            wrench_runtime_);
+                    }
                 }
             }
-            std::vector<std::vector<double> > costs(
-                state_count, std::vector<double>(count, infinity));
-            std::vector<std::vector<int> > parents(
-                state_count, std::vector<int>(count, -1));
-            for (std::size_t index = 0; index < count; ++index) {
-                costs[static_cast<std::size_t>(1) << index][index] =
-                    legTime(position, orientation,
-                            remaining[index].pose.pose.position,
-                            route_orientation[index],
-                            wrench_runtime_);
-            }
-            for (std::size_t mask = 1; mask < state_count; ++mask) {
-                for (std::size_t last = 0; last < count; ++last) {
-                    if (!(mask & (static_cast<std::size_t>(1) << last)) ||
-                        !std::isfinite(costs[mask][last])) continue;
-                    for (std::size_t next = 0; next < count; ++next) {
-                        const std::size_t bit = static_cast<std::size_t>(1) << next;
-                        if (mask & bit) continue;
-                        const std::size_t next_mask = mask | bit;
-                        const double candidate = costs[mask][last] + leg[last][next];
-                        if (candidate < costs[next_mask][next]) {
-                            costs[next_mask][next] = candidate;
-                            parents[next_mask][next] = static_cast<int>(last);
+            std::vector<std::vector<double> > fallback_dists;
+            const std::vector<std::vector<double> >* fallback_ptr = nullptr;
+            if (count > kExactRouteLimit) {
+                fallback_dists.assign(count, std::vector<double>(count, 0.0));
+                for (std::size_t a = 0; a < count; ++a) {
+                    for (std::size_t b = 0; b < count; ++b) {
+                        if (a != b) {
+                            fallback_dists[a][b] = pointDistance(
+                                remaining[a].pose.pose.position,
+                                remaining[b].pose.pose.position);
                         }
                     }
                 }
+                fallback_ptr = &fallback_dists;
+            }
+            double best_cost = 0.0;
+            std::vector<std::size_t> best_order = solveTspOrder(
+                count, start_costs, leg, end_costs, &best_cost, fallback_ptr);
+            if (log_route && count <= kExactRouteLimit) {
+                ROS_INFO("Estimated cycle route time: %.1f s", best_cost);
             }
 
-            const std::size_t full_mask = state_count - 1;
-            std::size_t last = 0;
-            double best_cost = infinity;
-            for (std::size_t index = 0; index < count; ++index) {
-                double candidate = costs[full_mask][index];
-                if (has_goal) {
-                    candidate += legTime(
-                        remaining[index].pose.pose.position, route_orientation[index],
-                        goal_it->pose.pose.position, checkpointRouteOrientation(*goal_it),
-                        wrench_runtime_);
+            if (wrench_runtime_ && count >= 4) {
+                const CheckpointTarget* goal_ptr = has_goal ? &(*goal_it) : nullptr;
+                const std::vector<std::vector<std::size_t> > cands = generateRouteCandidates(
+                    position, orientation, remaining, route_orientation,
+                    goal_ptr, goal_orientation, best_order, kRouteRolloutCandidates);
+                const auto makeRoutePair = [&](const std::vector<std::size_t>& ord,
+                                               std::vector<CheckpointTarget>* items_out,
+                                               std::vector<geometry_msgs::Quaternion>* oris_out) {
+                    items_out->clear();
+                    oris_out->clear();
+                    items_out->reserve(ord.size() + (has_goal ? 1 : 0));
+                    oris_out->reserve(ord.size() + (has_goal ? 1 : 0));
+                    for (std::size_t k = 0; k < ord.size(); ++k) {
+                        items_out->push_back(remaining[ord[k]]);
+                        oris_out->push_back(route_orientation[ord[k]]);
+                    }
+                    if (has_goal) {
+                        items_out->push_back(*goal_it);
+                        oris_out->push_back(goal_orientation);
+                    }
+                };
+                std::vector<CheckpointTarget> cand_items;
+                std::vector<geometry_msgs::Quaternion> cand_oris;
+                makeRoutePair(cands[0], &cand_items, &cand_oris);
+                const double curr_sim = fastSimulateRoute(
+                    position, orientation, cand_items, cand_oris, sim_mode_);
+                double best_sim = curr_sim;
+                bool best_is_base = true;
+                double cutoff = (curr_sim >= 900.0)
+                    ? curr_sim
+                    : (curr_sim - kRouteRolloutSwitchMargin);
+                for (std::size_t c = 1; c < cands.size(); ++c) {
+                    makeRoutePair(cands[c], &cand_items, &cand_oris);
+                    const double cand_sim = fastSimulateRoute(
+                        position, orientation, cand_items, cand_oris, sim_mode_, cutoff);
+                    if (cand_sim < cutoff) {
+                        best_order = cands[c];
+                        best_sim = cand_sim;
+                        best_is_base = false;
+                        cutoff = cand_sim;
+                    }
                 }
-                if (candidate < best_cost) {
-                    best_cost = candidate;
-                    last = index;
+                if (!best_is_base && log_route) {
+                    ROS_INFO("Closed-loop reranker improved route: %.2f s -> %.2f s",
+                             curr_sim, best_sim);
                 }
             }
-            if (log_route) ROS_INFO("Estimated cycle route time: %.1f s", best_cost);
 
-            std::vector<std::size_t> order;
-            std::size_t mask = full_mask;
-            int previous = static_cast<int>(last);
-            while (previous >= 0) {
-                const std::size_t index = static_cast<std::size_t>(previous);
-                order.push_back(index);
-                previous = parents[mask][index];
-                mask ^= static_cast<std::size_t>(1) << index;
-            }
-            for (std::vector<std::size_t>::const_reverse_iterator it = order.rbegin();
-                 it != order.rend(); ++it) route.push_back(remaining[*it]);
-        } else {
-            // Nearest-neighbor seed followed by 2-opt refinement for large custom missions.
-            const geometry_msgs::Point start_pos = position;
-            const geometry_msgs::Quaternion start_ori = orientation;
-            while (!remaining.empty()) {
-                std::size_t nearest_index = 0;
-                double nearest_leg_time = std::numeric_limits<double>::max();
-                for (std::size_t index = 0; index < remaining.size(); ++index) {
-                    const double candidate = legTime(position, orientation,
-                        remaining[index].pose.pose.position,
-                        checkpointRouteOrientation(remaining[index]),
-                        wrench_runtime_);
-                    if (candidate < nearest_leg_time) {
-                        nearest_leg_time = candidate;
-                        nearest_index = index;
-                    }
-                }
-                route.push_back(remaining[nearest_index]);
-                position = remaining[nearest_index].pose.pose.position;
-                orientation = checkpointRouteOrientation(remaining[nearest_index]);
-                remaining.erase(remaining.begin() + nearest_index);
-            }
-            const auto routeCost = [&](const std::vector<CheckpointTarget>& seq) -> double {
-                if (seq.empty()) return 0.0;
-                double total = legTime(start_pos, start_ori,
-                                       seq.front().pose.pose.position,
-                                       checkpointRouteOrientation(seq.front()),
-                                       wrench_runtime_);
-                for (std::size_t idx = 0; idx + 1 < seq.size(); ++idx) {
-                    total += legTime(seq[idx].pose.pose.position,
-                                     checkpointRouteOrientation(seq[idx]),
-                                     seq[idx + 1].pose.pose.position,
-                                     checkpointRouteOrientation(seq[idx + 1]),
-                                     wrench_runtime_);
-                }
-                if (has_goal) {
-                    total += legTime(seq.back().pose.pose.position,
-                                     checkpointRouteOrientation(seq.back()),
-                                     goal_it->pose.pose.position,
-                                     checkpointRouteOrientation(*goal_it),
-                                     wrench_runtime_);
-                }
-                return total;
-            };
-            double best_cost = routeCost(route);
-            bool improved = true;
-            while (improved && route.size() > 2) {
-                improved = false;
-                for (std::size_t i = 0; i + 1 < route.size(); ++i) {
-                    for (std::size_t j = i + 1; j < route.size(); ++j) {
-                        std::vector<CheckpointTarget> candidate = route;
-                        std::reverse(candidate.begin() + i, candidate.begin() + j + 1);
-                        const double candidate_cost = routeCost(candidate);
-                        if (candidate_cost + 1e-6 < best_cost) {
-                            route = candidate;
-                            best_cost = candidate_cost;
-                            improved = true;
-                        }
-                    }
-                }
+            for (std::size_t k = 0; k < best_order.size(); ++k) {
+                route.push_back(remaining[best_order[k]]);
             }
         }
         if (!has_goal && goalpoint_id >= 0) {

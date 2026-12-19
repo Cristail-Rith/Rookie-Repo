@@ -127,6 +127,10 @@ class UserTemplate:
     ROT_CRUISE_ANGLE = 0.9
     ROT_CRUISE_SPEED = 0.45
     ROUTE_SETTLE_TIME = 1.2
+    ROUTE_ROLLOUT_CANDIDATES = 10
+    ROUTE_ROLLOUT_DT = 0.035
+    ROUTE_ROLLOUT_AVAIL_STRIDE = 2
+    ROUTE_ROLLOUT_SWITCH_MARGIN = 0.35
     STABLE_LINEAR_SPEED = 0.068
     STABLE_ANGULAR_SPEED = 0.088
     STABLE_HOLD_TIME = 0.10
@@ -575,6 +579,64 @@ class UserTemplate:
             rot_time = 4.2 * angle
         return max(trans_time, rot_time) + 3.5
 
+    @classmethod
+    def _phys_leg_time(cls, left_position, left_orientation, right_position, right_orientation):
+        """Anisotropic thrust and torque leg estimate for route candidate generation."""
+        distance = cls._distance_between(left_position, right_position)
+        dot_q = sum(left_orientation[i] * right_orientation[i] for i in range(4))
+        angle = 2.0 * math.acos(min(1.0, abs(dot_q)))
+        eff_dist = max(0.0, distance - 0.10)
+        if eff_dist <= 0.02 or distance <= 1e-6:
+            trans_time = 0.0
+        else:
+            q1_conj = (-left_orientation[0], -left_orientation[1],
+                       -left_orientation[2], left_orientation[3])
+            q2_conj = (-right_orientation[0], -right_orientation[1],
+                       -right_orientation[2], right_orientation[3])
+            dir_world = (
+                (right_position[0] - left_position[0]) / distance,
+                (right_position[1] - left_position[1]) / distance,
+                (right_position[2] - left_position[2]) / distance,
+            )
+            dir_start = cls._rotate_vector(dir_world, q1_conj)
+            dir_end = cls._rotate_vector(dir_world, q2_conj)
+            f_start = cls._available_axis_force(dir_start, (0.0, 0.0, 0.0), 1.0)
+            f_end = cls._available_axis_force(dir_end, (0.0, 0.0, 0.0), 1.0)
+            f_brake = cls._available_axis_force(
+                (-dir_end[0], -dir_end[1], -dir_end[2]), (0.0, 0.0, 0.0), 1.0)
+            a_accel = (0.9313 * f_start + 0.0687 * f_end) * 1.44 / cls.BODY_MASS
+            a_brake = f_brake * 0.97 / cls.BODY_MASS
+            a_eff = (2.0 * a_accel * a_brake) / max(1e-5, a_accel + a_brake)
+            v_max = 0.3345
+            d_ramp = (v_max * v_max) / a_eff
+            trans_time = (
+                2.0 * math.sqrt(eff_dist / a_eff)
+                if eff_dist <= d_ramp
+                else 2.0 * math.sqrt(d_ramp / a_eff) + (eff_dist - d_ramp) / v_max
+            )
+        if angle <= cls.ROT_SKIP_THRESHOLD:
+            rot_time = 0.0
+        else:
+            q_target = [-v for v in right_orientation] if dot_q < 0.0 else right_orientation
+            qe = cls._quaternion_multiply(
+                (-q_target[0], -q_target[1], -q_target[2], q_target[3]), left_orientation)
+            if qe[3] < 0.0:
+                qe = [-v for v in qe]
+            sin_half = math.sqrt(qe[0] * qe[0] + qe[1] * qe[1] + qe[2] * qe[2])
+            tau = (
+                cls._max_axis_torque((-qe[0] / sin_half, -qe[1] / sin_half, -qe[2] / sin_half))
+                if sin_half > 1e-7 else 0.0020
+            )
+            alpha = (tau / cls.BODY_INERTIA) * 1.4569
+            w_max = 1.10
+            ang_ramp = (w_max * w_max) / max(1e-5, alpha)
+            rot_time = (
+                2.0 * math.sqrt(angle / alpha)
+                if angle <= ang_ramp
+                else 2.0 * math.sqrt(ang_ramp / alpha) + (angle - ang_ramp) / w_max
+            )
+        return max(trans_time, rot_time) + 0.0875 * min(trans_time, rot_time) + 0.3312
+
     def _leg_time(self, left_position, left_orientation, checkpoint):
         target_orientation = self._checkpoint_route_orientation(checkpoint)
         return self._pose_leg_time(
@@ -728,31 +790,12 @@ class UserTemplate:
         rospy.logerr('Navigation did not become ready before mission start')
         return False
 
-    def _plan_short_route(self, checkpoints, goalpoint_id=None, log_route=True):
-        """Plan the shortest closed-loop cycle starting at current pose and ending at Goal."""
-        with self._state_lock:
-            current_position = self._current_position
-            current_orientation = self._current_orientation
-
-        goal = next((item for item in checkpoints
-                     if item['checkpoint_id'] == goalpoint_id), None)
-        remaining = [item for item in checkpoints if item is not goal]
-        if goalpoint_id is not None and goal is None:
-            rospy.logwarn('Goal checkpoint %d is missing from the checkpoint list', goalpoint_id)
-
-        if not remaining:
-            route = []
-        elif current_position is None:
-            rospy.logwarn('Navigation pose not ready; visiting checkpoints by ID')
-            route = sorted(remaining, key=lambda item: item['checkpoint_id'])
-        elif len(remaining) <= self.EXACT_ROUTE_LIMIT:
-            count = len(remaining)
-            start_orientation = current_orientation or [0.0, 0.0, 0.0, 1.0]
-            start_costs = [self._leg_time(current_position, start_orientation, item)
-                           for item in remaining]
-            leg_costs = [[self._leg_time(left['position'],
-                                         self._checkpoint_route_orientation(left), right)
-                          for right in remaining] for left in remaining]
+    @classmethod
+    def _solve_tsp_order(cls, count, start_costs, leg_costs, end_costs, fallback_dists=None):
+        """Return visit order indices (0..count-1) via Held-Karp or greedy + 2-opt."""
+        if count <= 0:
+            return []
+        if count <= cls.EXACT_ROUTE_LIMIT:
             costs = {}
             parents = {}
             for index in range(count):
@@ -777,13 +820,7 @@ class UserTemplate:
                             parents[next_state] = last
 
             full_mask = (1 << count) - 1
-            last = min(
-                range(count),
-                key=lambda index: costs[(full_mask, index)] + (
-                    self._leg_time(
-                        remaining[index]['position'],
-                        self._checkpoint_route_orientation(remaining[index]), goal)
-                    if goal is not None else 0.0))
+            last = min(range(count), key=lambda idx: costs[(full_mask, idx)] + end_costs[idx])
             order = []
             mask = full_mask
             while last is not None:
@@ -791,50 +828,621 @@ class UserTemplate:
                 previous = parents[(mask, last)]
                 mask ^= 1 << last
                 last = previous
-            route = [remaining[index] for index in reversed(order)]
-        else:
-            start_pos = current_position
-            start_ori = current_orientation or [0.0, 0.0, 0.0, 1.0]
-            pool = list(remaining)
-            route = []
-            pos, ori = start_pos, start_ori
-            while pool:
-                next_checkpoint = min(
+            order.reverse()
+            return order
+
+        pool = list(range(count))
+        order = []
+        last = None
+        while pool:
+            if last is None:
+                nxt = min(pool, key=lambda idx: (start_costs[idx], idx))
+            else:
+                nxt = min(
                     pool,
-                    key=lambda item: (
-                        self._leg_time(pos, ori, item),
-                        self._distance_between(pos, item['position']),
-                        item['checkpoint_id'],
+                    key=lambda idx: (
+                        leg_costs[last][idx],
+                        fallback_dists[last][idx] if fallback_dists is not None else 0.0,
+                        idx,
                     ),
                 )
-                route.append(next_checkpoint)
-                pool.remove(next_checkpoint)
-                pos = next_checkpoint['position']
-                ori = self._checkpoint_route_orientation(next_checkpoint)
+            order.append(nxt)
+            pool.remove(nxt)
+            last = nxt
 
-            def route_cost(seq):
-                total = self._leg_time(start_pos, start_ori, seq[0])
-                for idx in range(len(seq) - 1):
-                    total += self._leg_time(
-                        seq[idx]['position'], self._checkpoint_route_orientation(seq[idx]),
-                        seq[idx + 1])
-                if goal is not None:
-                    total += self._leg_time(
-                        seq[-1]['position'], self._checkpoint_route_orientation(seq[-1]), goal)
-                return total
+        def order_cost(seq):
+            total = start_costs[seq[0]] + end_costs[seq[-1]]
+            for k in range(len(seq) - 1):
+                total += leg_costs[seq[k]][seq[k + 1]]
+            return total
 
-            best_cost = route_cost(route)
-            improved = True
-            while improved and len(route) > 2:
-                improved = False
-                for i in range(len(route) - 1):
-                    for j in range(i + 1, len(route)):
-                        candidate = route[:i] + list(reversed(route[i:j + 1])) + route[j + 1:]
-                        candidate_cost = route_cost(candidate)
-                        if candidate_cost + 1e-6 < best_cost:
-                            route = candidate
-                            best_cost = candidate_cost
-                            improved = True
+        best_cost = order_cost(order)
+        improved = True
+        while improved and len(order) > 2:
+            improved = False
+            for i in range(len(order) - 1):
+                for j in range(i + 1, len(order)):
+                    cand = order[:i] + list(reversed(order[i:j + 1])) + order[j + 1:]
+                    cand_cost = order_cost(cand)
+                    if cand_cost + 1e-6 < best_cost:
+                        order = cand
+                        best_cost = cand_cost
+                        improved = True
+        return order
+
+    @classmethod
+    def _generate_route_candidates(cls, start_pos, start_ori, remaining, rem_oris,
+                                   goal, goal_ori, base_order, max_cands):
+        """Build diverse candidate orderings (global metrics + Or-opt/2-opt neighbors)."""
+        count = len(remaining)
+        all_pos = [item['position'] for item in remaining]
+        all_ori = list(rem_oris)
+        if goal is not None:
+            all_pos.append(goal['position'])
+            all_ori.append(goal_ori)
+
+        def build_order(cost_fn):
+            sc = [cost_fn(start_pos, start_ori, rem_pos, rem_ori)
+                  for rem_pos, rem_ori in zip(all_pos[:count], all_ori[:count])]
+            lc = [
+                [cost_fn(all_pos[i], all_ori[i], all_pos[j], all_ori[j]) if i != j else 0.0
+                 for j in range(count)]
+                for i in range(count)
+            ]
+            ec = [
+                cost_fn(all_pos[i], all_ori[i], goal['position'], goal_ori) if goal is not None else 0.0
+                for i in range(count)
+            ]
+            return cls._solve_tsp_order(count, sc, lc, ec)
+
+        p_start = [cls._phys_leg_time(start_pos, start_ori, all_pos[i], all_ori[i])
+                   for i in range(count)]
+        p_leg = [
+            [cls._phys_leg_time(all_pos[i], all_ori[i], all_pos[j], all_ori[j]) if i != j else 0.0
+             for j in range(count)]
+            for i in range(count)
+        ]
+        p_end = [
+            cls._phys_leg_time(all_pos[i], all_ori[i], goal['position'], goal_ori)
+            if goal is not None else 0.0
+            for i in range(count)
+        ]
+        order_phys = cls._solve_tsp_order(count, p_start, p_leg, p_end)
+        order_dist = build_order(lambda p1, q1, p2, q2: cls._distance_between(p1, p2))
+        order_iso = build_order(lambda p1, q1, p2, q2: (
+            cls._distance_between(p1, p2) / 0.38 +
+            0.55 * math.sqrt(max(0.0, 2.0 * math.acos(min(1.0, abs(
+                q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3])))))
+        ))
+
+        rev_base = list(reversed(base_order))
+        rev_phys = list(reversed(order_phys))
+        seeds = []
+        seen = set()
+        for cand in (base_order, rev_base, order_phys, rev_phys, order_dist, order_iso):
+            tc = tuple(cand)
+            if tc not in seen:
+                seen.add(tc)
+                seeds.append(cand)
+
+        goal_idx = count if goal is not None else None
+
+        def unit_step(a, b):
+            dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+            d = math.sqrt(dx * dx + dy * dy + dz * dz)
+            return ((dx / d, dy / d, dz / d), d) if d > 1e-6 else ((0.0, 0.0, 0.0), 0.0)
+
+        # Rank local 2-opt/Or-opt neighbors by physical leg sum + corner momentum-reversal penalty.
+        def score_seq(seq):
+            tot = p_start[seq[0]] + p_end[seq[-1]]
+            for k in range(len(seq) - 1):
+                tot += p_leg[seq[k]][seq[k + 1]]
+            pts = [start_pos] + [all_pos[k] for k in seq]
+            if goal_idx is not None:
+                pts.append(all_pos[goal_idx])
+            for k in range(1, len(pts) - 1):
+                u1, d1 = unit_step(pts[k - 1], pts[k])
+                u2, d2 = unit_step(pts[k], pts[k + 1])
+                if d1 > 0.05 and d2 > 0.05:
+                    cos_t = max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2]))
+                    weight = min(1.0, d1 / 0.45) * min(1.0, d2 / 0.45)
+                    tot += 1.8 * weight * max(0.0, 0.5 - 0.5 * cos_t)
+            return tot
+
+        neighbors = []
+        for seed in (base_order, rev_base, order_phys):
+            m = len(seed)
+            for i in range(m - 1):
+                for j in range(i + 1, m):
+                    cand = seed[:i] + list(reversed(seed[i:j + 1])) + seed[j + 1:]
+                    tc = tuple(cand)
+                    if tc not in seen:
+                        seen.add(tc)
+                        neighbors.append((score_seq(cand), cand))
+            for i in range(m):
+                item = seed[i]
+                stripped = seed[:i] + seed[i + 1:]
+                for j in range(m):
+                    if j == i:
+                        continue
+                    cand = stripped[:j] + [item] + stripped[j:]
+                    tc = tuple(cand)
+                    if tc not in seen:
+                        seen.add(tc)
+                        neighbors.append((score_seq(cand), cand))
+
+        neighbors.sort(key=lambda pair: pair[0])
+        for _, cand in neighbors[:max(0, max_cands - len(seeds))]:
+            seeds.append(cand)
+        return seeds[:max_cands]
+
+    @classmethod
+    def _fast_simulate_route(cls, start_pos, start_ori, route_items, route_oris,
+                             sim_mode='regular', cutoff=float('inf')):
+        """Fast 6-DOF closed-loop controller rollout capturing carryover & fan coupling."""
+        step_dt = cls.ROUTE_ROLLOUT_DT
+        avail_stride = cls.ROUTE_ROLLOUT_AVAIL_STRIDE
+        pos0, pos1, pos2 = float(start_pos[0]), float(start_pos[1]), float(start_pos[2])
+        v0 = v1 = v2 = 0.0
+        q0, q1, q2, q3 = float(start_ori[0]), float(start_ori[1]), float(start_ori[2]), float(start_ori[3])
+        qn = math.sqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3)
+        if qn > 1e-12:
+            q0, q1, q2, q3 = q0 / qn, q1 / qn, q2 / qn, q3 / qn
+        else:
+            q0, q1, q2, q3 = 0.0, 0.0, 0.0, 1.0
+        o0 = o1 = o2 = 0.0
+
+        delay_n = max(1, int(round(0.10 / step_dt)))
+        ring = [(pos0, pos1, pos2, q0, q1, q2, q3, v0, v1, v2, o0, o1, o2)] * delay_n
+        ring_i = 0
+
+        mass = cls.BODY_MASS
+        inv_m = 1.0 / mass
+        inertia = cls.BODY_INERTIA
+        inv_i = 1.0 / inertia
+        f_limit = cls.WRENCH_FAN_TOTAL_LIMIT
+        a_act = 1.0 - 0.5 ** (step_dt / 0.01)
+        cfb0 = cfb1 = cfb2 = 0.0
+        ctb0 = ctb1 = ctb2 = 0.0
+
+        k_dt = step_dt / cls.WRENCH_CONTROL_DT
+        ve_a = 1.0 - (1.0 - cls.WRENCH_VEL_EMA_ALPHA) ** k_dt
+        ve_keep = 1.0 - ve_a
+        av_up_a = 1.0 - (1.0 - cls.WRENCH_AVAIL_UP_ALPHA) ** k_dt
+        av_up_keep = 1.0 - av_up_a
+        ie_decay = 0.85 ** k_dt
+
+        wf0 = cls.FAN_WP[4][0]
+        wf1 = cls.FAN_WP[1][1]
+        wf2 = cls.FAN_WP[2][2]
+        wt0 = cls.FAN_WP[1][3]
+        wt1 = cls.FAN_WP[2][4]
+        wt2 = cls.FAN_WP[0][5]
+        v_max = cls.LINEAR_MAX_SPEED
+        kv_lin = cls.LINEAR_VELOCITY_GAIN
+        ka_acc = cls.LINEAR_ACCEL_GAIN
+        ka_brk = cls.LINEAR_BRAKE_ACCEL_GAIN
+        ki_hov = cls.WRENCH_HOVER_KI
+        mx_i = cls.WRENCH_HOVER_INT_LIMIT / max(1e-6, ki_hov)
+        ang_wmax = cls.ANGULAR_MAX_SPEED
+        ang_kg = cls.ANGULAR_RATE_GAIN
+        ts_k = cls.ANGULAR_TORQUE_GAIN * inertia
+        nav_comp = cls.WRENCH_NAV_DELAY_COMP
+        smooth = cls._smoothstep
+
+        def fan_f(f0, f1, f2):
+            fl0 = fl1 = fl2 = fl3 = fl4 = fl5 = fl6 = fl7 = 0.0
+            if f0 > 0.0:
+                v = wf0 * f0; fl4 += v; fl5 += v; fl6 += v; fl7 += v
+            elif f0 < 0.0:
+                v = -wf0 * f0; fl0 += v; fl1 += v; fl2 += v; fl3 += v
+            if f1 > 0.0:
+                v = wf1 * f1; fl1 += v; fl2 += v; fl6 += v; fl7 += v
+            elif f1 < 0.0:
+                v = -wf1 * f1; fl0 += v; fl3 += v; fl4 += v; fl5 += v
+            if f2 > 0.0:
+                v = wf2 * f2; fl2 += v; fl3 += v; fl4 += v; fl7 += v
+            elif f2 < 0.0:
+                v = -wf2 * f2; fl0 += v; fl1 += v; fl5 += v; fl6 += v
+            return fl0, fl1, fl2, fl3, fl4, fl5, fl6, fl7
+
+        def fan_t(t0, t1, t2):
+            fl0 = fl1 = fl2 = fl3 = fl4 = fl5 = fl6 = fl7 = 0.0
+            if t0 > 0.0:
+                v = wt0 * t0; fl1 += v; fl3 += v; fl4 += v; fl6 += v
+            elif t0 < 0.0:
+                v = -wt0 * t0; fl0 += v; fl2 += v; fl5 += v; fl7 += v
+            if t1 > 0.0:
+                v = wt1 * t1; fl2 += v; fl3 += v; fl5 += v; fl6 += v
+            elif t1 < 0.0:
+                v = -wt1 * t1; fl0 += v; fl1 += v; fl4 += v; fl7 += v
+            if t2 > 0.0:
+                v = wt2 * t2; fl0 += v; fl3 += v; fl6 += v; fl7 += v
+            elif t2 < 0.0:
+                v = -wt2 * t2; fl1 += v; fl2 += v; fl4 += v; fl5 += v
+            return fl0, fl1, fl2, fl3, fl4, fl5, fl6, fl7
+
+        def bisect_span(a0, a1, a2, a3, a4, a5, a6, a7,
+                        c0, c1, c2, c3, c4, c5, c6, c7, ra, rc, upper):
+            # Seminorm R(m*a + c) satisfies |R(m*a + c) - m*R(a)| <= R(c), tightening the bracket.
+            lo = (f_limit - rc) / ra
+            if lo < 0.0:
+                lo = 0.0
+            elif lo > upper:
+                lo = upper
+            hi = (f_limit + rc) / ra
+            if hi > upper:
+                hi = upper
+            for _ in range(6):
+                m = 0.5 * (lo + hi)
+                x0 = a0 * m + c0; x1 = a1 * m + c1; x2 = a2 * m + c2; x3 = a3 * m + c3
+                x4 = a4 * m + c4; x5 = a5 * m + c5; x6 = a6 * m + c6; x7 = a7 * m + c7
+                if (max(x0, x1, x2, x3, x4, x5, x6, x7) - min(x0, x1, x2, x3, x4, x5, x6, x7)) <= f_limit:
+                    lo = m
+                else:
+                    hi = m
+            return lo
+
+        def avail_fast(d0, d1, d2, b0, b1, b2, b3, b4, b5, b6, b7, hs):
+            a0, a1, a2, a3, a4, a5, a6, a7 = fan_f(d0, d1, d2)
+            ra = max(a0, a1, a2, a3, a4, a5, a6, a7) - min(a0, a1, a2, a3, a4, a5, a6, a7)
+            if ra < 1e-12:
+                return 0.19
+            c0, c1, c2, c3 = b0 * hs, b1 * hs, b2 * hs, b3 * hs
+            c4, c5, c6, c7 = b4 * hs, b5 * hs, b6 * hs, b7 * hs
+            rc = max(c0, c1, c2, c3, c4, c5, c6, c7) - min(c0, c1, c2, c3, c4, c5, c6, c7)
+            lo = bisect_span(a0, a1, a2, a3, a4, a5, a6, a7, c0, c1, c2, c3, c4, c5, c6, c7, ra, rc, 0.19)
+            return lo if lo > 0.01 else 0.01
+
+        def scale_force_fast(f0, f1, f2, b0, b1, b2, b3, b4, b5, b6, b7, rb):
+            a0, a1, a2, a3, a4, a5, a6, a7 = fan_f(f0, f1, f2)
+            x0 = a0 + b0; x1 = a1 + b1; x2 = a2 + b2; x3 = a3 + b3
+            x4 = a4 + b4; x5 = a5 + b5; x6 = a6 + b6; x7 = a7 + b7
+            if (max(x0, x1, x2, x3, x4, x5, x6, x7) - min(x0, x1, x2, x3, x4, x5, x6, x7)) <= f_limit:
+                return f0, f1, f2
+            if rb >= f_limit:
+                return 0.0, 0.0, 0.0
+            ra = max(a0, a1, a2, a3, a4, a5, a6, a7) - min(a0, a1, a2, a3, a4, a5, a6, a7)
+            if ra < 1e-12:
+                return f0, f1, f2
+            lo = bisect_span(a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, ra, rb, 1.0)
+            return f0 * lo, f1 * lo, f2 * lo
+
+        total_t = 0.0
+        for cp, qg in zip(route_items, route_oris):
+            tp = cp['position']
+            tx, ty, tz = tp[0], tp[1], tp[2]
+            qg0, qg1, qg2, qg3 = qg[0], qg[1], qg[2], qg[3]
+            dbands = cp['distance_bands']
+            db0 = dbands[0][0] if dbands else 0.10
+            pos_tol = min(cls.WRENCH_POS_TOL, db0 * 0.68)
+            proj_lim = min(max(cls.WRENCH_POS_TOL * 1.16, 0.076), db0 * 0.76)
+            att_tol = cls.WRENCH_ATT_TOL_DEG
+            if sim_mode != 'beginners':
+                if cp['centering_bands']:
+                    att_tol = min(att_tol, cp['centering_bands'][0][0] * 0.68)
+                if cp['roll_bands']:
+                    att_tol = min(att_tol, cp['roll_bands'][0][0] * 0.68)
+
+            ve0 = ve1 = ve2 = 0.0
+            have_ve = False
+            filt_avail = None
+            last_ra = 0.09
+            pfb0 = pfb1 = pfb2 = 0.0
+            ptb0 = ptb1 = ptb2 = 0.0
+            ie0 = ie1 = ie2 = 0.0
+            stable_t = -1.0
+            el = 0.0
+            tick = 0
+            while el < 65.0:
+                if total_t + el >= cutoff + 0.05:
+                    return cutoff + 1.0
+                mp0, mp1, mp2, mq0, mq1, mq2, mq3, mv0, mv1, mv2, mo0, mo1, mo2 = ring[ring_i]
+                dx = tx - mp0; dy = ty - mp1; dz = tz - mp2
+                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                if not have_ve:
+                    ve0, ve1, ve2 = mv0, mv1, mv2
+                    have_ve = True
+                else:
+                    ve0 = ve_keep * ve0 + ve_a * mv0
+                    ve1 = ve_keep * ve1 + ve_a * mv1
+                    ve2 = ve_keep * ve2 + ve_a * mv2
+                sp_ema = math.sqrt(ve0 * ve0 + ve1 * ve1 + ve2 * ve2)
+                dot_q = qg0 * mq0 + qg1 * mq1 + qg2 * mq2 + qg3 * mq3
+                if dot_q < 0.0:
+                    qt0, qt1, qt2, qt3 = -qg0, -qg1, -qg2, -qg3
+                else:
+                    qt0, qt1, qt2, qt3 = qg0, qg1, qg2, qg3
+                qc0, qc1, qc2, qc3 = -qt0, -qt1, -qt2, qt3
+                qe0 = qc3 * mq0 + qc0 * mq3 + qc1 * mq2 - qc2 * mq1
+                qe1 = qc3 * mq1 - qc0 * mq2 + qc1 * mq3 + qc2 * mq0
+                qe2 = qc3 * mq2 + qc0 * mq1 - qc1 * mq0 + qc2 * mq3
+                qe3 = qc3 * mq3 - qc0 * mq0 - qc1 * mq1 - qc2 * mq2
+                if qe3 < 0.0:
+                    qe0, qe1, qe2, qe3 = -qe0, -qe1, -qe2, -qe3
+                sh = math.sqrt(qe0 * qe0 + qe1 * qe1 + qe2 * qe2)
+                theta = 2.0 * math.atan2(sh, qe3)
+                ang_deg = theta * 57.29577951308232
+                sp_ang = math.sqrt(mo0 * mo0 + mo1 * mo1 + mo2 * mo2)
+                if dist > 1e-6:
+                    dw0, dw1, dw2 = dx / dist, dy / dist, dz / dist
+                    va = ve0 * dw0 + ve1 * dw1 + ve2 * dw2
+                else:
+                    dw0 = dw1 = dw2 = 0.0
+                    va = 0.0
+
+                pdx = (mp0 + ve0 * nav_comp) - tx
+                pdy = (mp1 + ve1 * nav_comp) - ty
+                pdz = (mp2 + ve2 * nav_comp) - tz
+                d_proj = math.sqrt(pdx * pdx + pdy * pdy + pdz * pdz)
+                if (dist <= pos_tol and d_proj <= proj_lim and ang_deg <= att_tol and
+                        sp_ema <= cls.WRENCH_VEL_TOL and sp_ang <= cls.WRENCH_OMEGA_TOL):
+                    if stable_t < 0.0:
+                        stable_t = el
+                    fast_c = (dist <= pos_tol * 0.72 and d_proj <= proj_lim * 0.72 and
+                              ang_deg <= att_tol * 0.75 and sp_ema <= cls.WRENCH_FAST_VEL_TOL)
+                    need_h = cls.WRENCH_FAST_HOLD_TIME if fast_c else cls.WRENCH_HOLD_TIME
+                    if el - stable_t >= need_h:
+                        total_t += el
+                        break
+                    hold_u = min(1.0, (el - stable_t + step_dt) / need_h)
+                else:
+                    stable_t = -1.0
+                    hold_u = 0.0
+
+                s_far = smooth(0.40, 0.70, dist) * (1.0 - smooth(120.0, 150.0, ang_deg))
+                stb = (1.0 - smooth(0.030, 0.065, sp_ema)) * (1.0 - smooth(0.025, 0.055, va if va > 0.0 else 0.0))
+                s_close = (1.0 - smooth(0.08, 0.22, dist)) * stb
+                base_tl = cls.WRENCH_FAN_TORQUE_LIMIT + (
+                    cls.WRENCH_FAN_CLOSE_TORQUE_LIMIT - cls.WRENCH_FAN_TORQUE_LIMIT) * s_close
+                base_tl += (cls.WRENCH_FAN_FAR_TORQUE_LIMIT - base_tl) * s_far
+                t_tr_e = 2.0 * math.sqrt((dist if dist > 0.02 else 0.02) / 0.030)
+                t_rot_e = theta / 0.38 + 0.6
+                urg = smooth(0.75, 1.25, t_rot_e / (t_tr_e if t_tr_e > 0.4 else 0.4)) * smooth(15.0, 50.0, ang_deg)
+                nbr = smooth(0.45, 0.75, dist) * (1.0 - smooth(0.12, 0.20, va if va > 0.0 else 0.0))
+                boost_e = urg * (stb if stb > nbr else nbr)
+                if cls.WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT > base_tl:
+                    base_tl += (cls.WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT - base_tl) * boost_e
+                s_brk = (
+                    (1.0 - smooth(0.24, 0.42, dist)) * smooth(0.08, 0.15, dist) *
+                    smooth(0.03, 0.075, va) * (1.0 - smooth(6.0, 18.0, ang_deg))
+                )
+                tl = base_tl + (cls.WRENCH_FAN_BRAKE_TORQUE_LIMIT - base_tl) * s_brk
+                t_slew = cls.WRENCH_TORQUE_SLEW + (cls.WRENCH_CLOSE_TORQUE_SLEW - cls.WRENCH_TORQUE_SLEW) * s_close
+
+                if sh > 1e-7:
+                    ea0, ea1, ea2 = -qe0 / sh, -qe1 / sh, -qe2 / sh
+                    ow = -(mo0 * ea0 + mo1 * ea1 + mo2 * ea2)
+                    te = theta - cls.WRENCH_ROT_LAG_COMP * (ow if ow > 0.0 else 0.0)
+                    if te < 0.0:
+                        te = 0.0
+                    e0, e1, e2, e3, e4, e5, e6, e7 = fan_t(ea0, ea1, ea2)
+                    mt = max(e0, e1, e2, e3, e4, e5, e6, e7) - min(e0, e1, e2, e3, e4, e5, e6, e7)
+                    max_tau = (0.026 / mt) if mt > 1e-9 else 0.005
+                    aa = (max_tau * (tl / 0.026) * cls.WRENCH_ROT_ALPHA_FACTOR) * inv_i
+                    ws = min(ang_wmax, math.sqrt(2.0 * aa * te), ang_kg * te)
+                    wc0, wc1, wc2 = ws * ea0, ws * ea1, ws * ea2
+                else:
+                    wc0 = wc1 = wc2 = 0.0
+                tb0, tb1, tb2 = ts_k * (wc0 - mo0), ts_k * (wc1 - mo1), ts_k * (wc2 - mo2)
+                t0f, t1f, t2f, t3f, t4f, t5f, t6f, t7f = fan_t(tb0, tb1, tb2)
+                mft = max(t0f, t1f, t2f, t3f, t4f, t5f, t6f, t7f) - min(t0f, t1f, t2f, t3f, t4f, t5f, t6f, t7f)
+                if mft > tl and mft > 1e-12:
+                    r = tl / mft
+                    tb0 *= r; tb1 *= r; tb2 *= r
+                md = t_slew * step_dt
+                d0, d1, d2 = tb0 - ptb0, tb1 - ptb1, tb2 - ptb2
+                dn = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+                if dn > md and dn > 1e-12:
+                    r = md / dn
+                    tb0 = ptb0 + d0 * r; tb1 = ptb1 + d1 * r; tb2 = ptb2 + d2 * r
+                b0, b1, b2, b3, b4, b5, b6, b7 = fan_t(tb0, tb1, tb2)
+                mft = max(b0, b1, b2, b3, b4, b5, b6, b7) - min(b0, b1, b2, b3, b4, b5, b6, b7)
+                if mft > tl and mft > 1e-12:
+                    r = tl / mft
+                    tb0 *= r; tb1 *= r; tb2 *= r
+                    b0, b1, b2, b3, b4, b5, b6, b7 = fan_t(tb0, tb1, tb2)
+                    mft = tl
+
+                if dist > 1e-6:
+                    if (tick % avail_stride) == 0 or filt_avail is None:
+                        bdw0, bdw1, bdw2 = -dw0, -dw1, -dw2
+                        ix = mq3 * bdw0 - mq1 * bdw2 + mq2 * bdw1
+                        iy = mq3 * bdw1 + mq0 * bdw2 - mq2 * bdw0
+                        iz = mq3 * bdw2 - mq0 * bdw1 + mq1 * bdw0
+                        iw = mq0 * bdw0 + mq1 * bdw1 + mq2 * bdw2
+                        bdb0 = ix * mq3 + iw * mq0 + iy * mq2 - iz * mq1
+                        bdb1 = iy * mq3 + iw * mq1 + iz * mq0 - ix * mq2
+                        bdb2 = iz * mq3 + iw * mq2 + ix * mq1 - iy * mq0
+                        ix = qt3 * bdw0 - qt1 * bdw2 + qt2 * bdw1
+                        iy = qt3 * bdw1 + qt0 * bdw2 - qt2 * bdw0
+                        iz = qt3 * bdw2 - qt0 * bdw1 + qt1 * bdw0
+                        iw = qt0 * bdw0 + qt1 * bdw1 + qt2 * bdw2
+                        bdt0 = ix * qt3 + iw * qt0 + iy * qt2 - iz * qt1
+                        bdt1 = iy * qt3 + iw * qt1 + iz * qt0 - ix * qt2
+                        bdt2 = iz * qt3 + iw * qt2 + ix * qt1 - iy * qt0
+                        sd = smooth(cls.WRENCH_ROT_NEAR_DIST, cls.WRENCH_ROT_FAR_DIST, dist)
+                        ns = 1.0 - (1.0 - cls.WRENCH_ROT_FAR_SCALE) * sd
+                        rn = max(smooth(5.0, 16.0, ang_deg), smooth(0.04, 0.10, sp_ang))
+                        nr = (1.0 - smooth(0.30, 0.55, dist)) * rn
+                        rhs = ns + (1.0 - ns) * nr
+                        last_ra = min(
+                            avail_fast(bdb0, bdb1, bdb2, b0, b1, b2, b3, b4, b5, b6, b7, rhs),
+                            avail_fast(bdt0, bdt1, bdt2, b0, b1, b2, b3, b4, b5, b6, b7, rhs),
+                        )
+                    ra = last_ra
+                    if filt_avail is None or ra < filt_avail:
+                        filt_avail = ra
+                    else:
+                        filt_avail = av_up_keep * filt_avail + av_up_a * ra
+                    st = max(smooth(8.0, 25.0, ang_deg), smooth(0.08, 0.25, sp_ang))
+                    es = cls.WRENCH_BRAKE_SAFETY + (cls.WRENCH_ROT_BRAKE_SAFETY - cls.WRENCH_BRAKE_SAFETY) * st
+                    ed = nav_comp + (cls.WRENCH_ROT_NAV_DELAY_COMP - nav_comp) * st
+                    ab = (filt_avail * es) * inv_m
+                    de = dist - ed * (va if va > 0.0 else 0.0)
+                    if de < 0.0:
+                        de = 0.0
+                    vs = min(v_max, math.sqrt(2.0 * ab * de), kv_lin * de)
+                    if el < cls.WRENCH_START_RAMP_TIME:
+                        vai = va if va > 0.0 else 0.0
+                        vs = vai + (vs - vai) * smooth(0.0, cls.WRENCH_START_RAMP_TIME, el)
+                    vr0, vr1, vr2 = vs * dw0, vs * dw1, vs * dw2
+                else:
+                    vs = 0.0
+                    vr0 = vr1 = vr2 = 0.0
+
+                if dist < cls.WRENCH_HOVER_INT_DIST and sp_ema < cls.WRENCH_HOVER_INT_VEL:
+                    ie0 = max(-mx_i, min(mx_i, ie0 + dx * step_dt))
+                    ie1 = max(-mx_i, min(mx_i, ie1 + dy * step_dt))
+                    ie2 = max(-mx_i, min(mx_i, ie2 + dz * step_dt))
+                else:
+                    ie0 *= ie_decay; ie1 *= ie_decay; ie2 *= ie_decay
+                nbz = 1.0 - smooth(0.32, 0.50, dist)
+                ov = smooth(-0.006, 0.020, va - vs)
+                ovm = smooth(v_max - 0.015, v_max + 0.015, sp_ema)
+                sbr = max(nbz * ov, ovm)
+                ag = ka_acc + (ka_brk - ka_acc) * sbr
+                stm = (1.0 - smooth(0.010, cls.WRENCH_TERM_GAIN_DIST, dist)) * (1.0 - smooth(0.025, 0.065, sp_ema))
+                ag += (cls.WRENCH_TERM_ACCEL_GAIN - ag) * stm
+                fw0 = ag * (vr0 - ve0) * mass + ki_hov * ie0
+                fw1 = ag * (vr1 - ve1) * mass + ki_hov * ie1
+                fw2 = ag * (vr2 - ve2) * mass + ki_hov * ie2
+                ix = mq3 * fw0 - mq1 * fw2 + mq2 * fw1
+                iy = mq3 * fw1 + mq0 * fw2 - mq2 * fw0
+                iz = mq3 * fw2 - mq0 * fw1 + mq1 * fw0
+                iw = mq0 * fw0 + mq1 * fw1 + mq2 * fw2
+                fb0 = ix * mq3 + iw * mq0 + iy * mq2 - iz * mq1
+                fb1 = iy * mq3 + iw * mq1 + iz * mq0 - ix * mq2
+                fb2 = iz * mq3 + iw * mq2 + ix * mq1 - iy * mq0
+                fb0, fb1, fb2 = scale_force_fast(fb0, fb1, fb2, b0, b1, b2, b3, b4, b5, b6, b7, mft)
+
+                sbl = (1.0 - smooth(0.45, 0.70, dist)) * smooth(-0.005, 0.025, va - vs)
+                alpf = cls.WRENCH_FORCE_LPF_ACCEL + (cls.WRENCH_FORCE_LPF_BRAKE - cls.WRENCH_FORCE_LPF_ACCEL) * sbl
+                fb0 = (1.0 - alpf) * pfb0 + alpf * fb0
+                fb1 = (1.0 - alpf) * pfb1 + alpf * fb1
+                fb2 = (1.0 - alpf) * pfb2 + alpf * fb2
+                sr = (cls.WRENCH_FORCE_SLEW_ACCEL + (cls.WRENCH_FORCE_SLEW_BRAKE - cls.WRENCH_FORCE_SLEW_ACCEL) * sbl) * step_dt
+                df0, df1, df2 = fb0 - pfb0, fb1 - pfb1, fb2 - pfb2
+                dfn = math.sqrt(df0 * df0 + df1 * df1 + df2 * df2)
+                if dfn > sr and dfn > 1e-12:
+                    r = sr / dfn
+                    fb0 = pfb0 + df0 * r; fb1 = pfb1 + df1 * r; fb2 = pfb2 + df2 * r
+                fb0, fb1, fb2 = scale_force_fast(fb0, fb1, fb2, b0, b1, b2, b3, b4, b5, b6, b7, mft)
+
+                if hold_u > 0.0:
+                    ease = 1.0 - 0.80 * (hold_u * hold_u * (3.0 - 2.0 * hold_u))
+                    fb0 *= ease; fb1 *= ease; fb2 *= ease
+                    tb0 *= ease; tb1 *= ease; tb2 *= ease
+                pfb0, pfb1, pfb2 = fb0, fb1, fb2
+                ptb0, ptb1, ptb2 = tb0, tb1, tb2
+
+                cfb0 += a_act * (fb0 - cfb0); cfb1 += a_act * (fb1 - cfb1); cfb2 += a_act * (fb2 - cfb2)
+                ctb0 += a_act * (tb0 - ctb0); ctb1 += a_act * (tb1 - ctb1); ctb2 += a_act * (tb2 - ctb2)
+                ix = q3 * cfb0 + q1 * cfb2 - q2 * cfb1
+                iy = q3 * cfb1 - q0 * cfb2 + q2 * cfb0
+                iz = q3 * cfb2 + q0 * cfb1 - q1 * cfb0
+                iw = -q0 * cfb0 - q1 * cfb1 - q2 * cfb2
+                fx = ix * q3 - iw * q0 - iy * q2 + iz * q1
+                fy = iy * q3 - iw * q1 - iz * q0 + ix * q2
+                fz = iz * q3 - iw * q2 - ix * q1 + iy * q0
+                v0 += fx * inv_m * step_dt; v1 += fy * inv_m * step_dt; v2 += fz * inv_m * step_dt
+                pos0 += v0 * step_dt; pos1 += v1 * step_dt; pos2 += v2 * step_dt
+                o0 += ctb0 * inv_i * step_dt; o1 += ctb1 * inv_i * step_dt; o2 += ctb2 * inv_i * step_dt
+                om = math.sqrt(o0 * o0 + o1 * o1 + o2 * o2)
+                if om > 1e-12:
+                    ha = om * step_dt * 0.5
+                    s = math.sin(ha) / om
+                    dqx, dqy, dqz, dqw = o0 * s, o1 * s, o2 * s, math.cos(ha)
+                    nq0 = q3 * dqx + q0 * dqw + q1 * dqz - q2 * dqy
+                    nq1 = q3 * dqy - q0 * dqz + q1 * dqw + q2 * dqx
+                    nq2 = q3 * dqz + q0 * dqy - q1 * dqx + q2 * dqw
+                    nq3 = q3 * dqw - q0 * dqx - q1 * dqy - q2 * dqz
+                    qn_d = math.sqrt(nq0 * nq0 + nq1 * nq1 + nq2 * nq2 + nq3 * nq3)
+                    q0, q1, q2, q3 = nq0 / qn_d, nq1 / qn_d, nq2 / qn_d, nq3 / qn_d
+                el += step_dt
+                tick += 1
+                ring[ring_i] = (pos0, pos1, pos2, q0, q1, q2, q3, v0, v1, v2, o0, o1, o2)
+                ring_i = (ring_i + 1) % delay_n
+            else:
+                return 999.0
+            if total_t >= cutoff:
+                return cutoff + 1.0
+        return total_t
+
+    def _plan_short_route(self, checkpoints, goalpoint_id=None, log_route=True):
+        """Plan the shortest closed-loop cycle starting at current pose and ending at Goal."""
+        with self._state_lock:
+            current_position = self._current_position
+            current_orientation = self._current_orientation
+
+        goal = next((item for item in checkpoints
+                     if item['checkpoint_id'] == goalpoint_id), None)
+        remaining = [item for item in checkpoints if item is not goal]
+        if goalpoint_id is not None and goal is None:
+            rospy.logwarn('Goal checkpoint %d is missing from the checkpoint list', goalpoint_id)
+
+        if not remaining:
+            route = []
+        elif current_position is None:
+            rospy.logwarn('Navigation pose not ready; visiting checkpoints by ID')
+            route = sorted(remaining, key=lambda item: item['checkpoint_id'])
+        else:
+            count = len(remaining)
+            start_orientation = current_orientation or [0.0, 0.0, 0.0, 1.0]
+            rem_oris = [self._checkpoint_route_orientation(item) for item in remaining]
+            goal_ori = self._checkpoint_route_orientation(goal) if goal is not None else None
+            start_costs = [self._pose_leg_time(
+                current_position, start_orientation,
+                remaining[i]['position'], rem_oris[i], use_wrench=self._wrench_runtime)
+                for i in range(count)]
+            leg_costs = [[self._pose_leg_time(
+                remaining[i]['position'], rem_oris[i],
+                remaining[j]['position'], rem_oris[j], use_wrench=self._wrench_runtime)
+                for j in range(count)] for i in range(count)]
+            end_costs = [
+                self._pose_leg_time(
+                    remaining[i]['position'], rem_oris[i],
+                    goal['position'], goal_ori, use_wrench=self._wrench_runtime)
+                if goal is not None else 0.0
+                for i in range(count)
+            ]
+            fallback_dists = None
+            if count > self.EXACT_ROUTE_LIMIT:
+                fallback_dists = [[self._distance_between(
+                    remaining[i]['position'], remaining[j]['position'])
+                    for j in range(count)] for i in range(count)]
+            best_order = self._solve_tsp_order(
+                count, start_costs, leg_costs, end_costs, fallback_dists=fallback_dists)
+
+            if self._wrench_runtime and count >= 4:
+                cands = self._generate_route_candidates(
+                    current_position, start_orientation, remaining, rem_oris,
+                    goal, goal_ori, best_order, self.ROUTE_ROLLOUT_CANDIDATES)
+                curr_sim = self._fast_simulate_route(
+                    current_position, start_orientation,
+                    [remaining[i] for i in cands[0]] + ([goal] if goal is not None else []),
+                    [rem_oris[i] for i in cands[0]] + ([goal_ori] if goal is not None else []),
+                    sim_mode=self._sim_mode)
+                best_sim = curr_sim
+                best_is_base = True
+                cutoff = (curr_sim if curr_sim >= 900.0
+                          else curr_sim - self.ROUTE_ROLLOUT_SWITCH_MARGIN)
+                for cand in cands[1:]:
+                    cand_items = [remaining[i] for i in cand] + ([goal] if goal is not None else [])
+                    cand_oris = [rem_oris[i] for i in cand] + ([goal_ori] if goal is not None else [])
+                    cand_sim = self._fast_simulate_route(
+                        current_position, start_orientation, cand_items, cand_oris,
+                        sim_mode=self._sim_mode, cutoff=cutoff)
+                    if cand_sim < cutoff:
+                        best_order = cand
+                        best_sim = cand_sim
+                        best_is_base = False
+                        cutoff = cand_sim
+                if not best_is_base and log_route:
+                    rospy.loginfo('Closed-loop reranker improved route: %.2f s -> %.2f s',
+                                  curr_sim, best_sim)
+
+            route = [remaining[index] for index in best_order]
 
         if goal is not None:
             route.append(goal)
