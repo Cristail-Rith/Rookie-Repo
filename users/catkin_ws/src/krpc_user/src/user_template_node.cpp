@@ -54,18 +54,18 @@ const double kBodyInertia = 0.0136;
 const double kWrenchFanTotalLimit = 0.0598;
 const double kWrenchFanFarTorqueLimit = 0.012;
 const double kWrenchFanTorqueLimit = 0.022;
-const double kWrenchFanCloseTorqueLimit = 0.052;
+const double kWrenchFanCloseTorqueLimit = 0.045;
 const double kWrenchFanRotBoostTorqueLimit = 0.050;
 const double kWrenchFanBrakeTorqueLimit = 0.011;
 const double kWrenchControlDt = 0.02;
-const double kLinearMaxSpeed = 0.64;
-const double kLinearVelocityGain = 6.00;
-const double kLinearAccelGain = 7.60;
-const double kLinearBrakeAccelGain = 9.80;
-const double kWrenchBrakeSafety = 0.875;
-const double kWrenchRotBrakeSafety = 0.85;
-const double kWrenchNavDelayComp = 0.190;
-const double kWrenchRotNavDelayComp = 0.200;
+const double kLinearMaxSpeed = 0.85;
+const double kLinearVelocityGain = 7.50;
+const double kLinearAccelGain = 9.50;
+const double kLinearBrakeAccelGain = 12.00;
+const double kWrenchBrakeSafety = 0.950;
+const double kWrenchRotBrakeSafety = 0.880;
+const double kWrenchNavDelayComp = 0.154;
+const double kWrenchRotNavDelayComp = 0.188;
 const double kAngularMaxSpeed = 1.40;
 const double kAngularRateGain = 3.30;
 const double kAngularTorqueGain = 5.80;
@@ -76,22 +76,22 @@ const double kWrenchAttTolDeg = 6.8;
 const double kWrenchVelTol = 0.070;
 const double kWrenchOmegaTol = 0.090;
 const double kWrenchFastVelTol = 0.050;
-const double kWrenchHoldTime = 0.10;
-const double kWrenchFastHoldTime = 0.07;
+const double kWrenchHoldTime = 0.075;
+const double kWrenchFastHoldTime = 0.05;
 const double kWrenchRotFarDist = 0.85;
 const double kWrenchRotNearDist = 0.35;
-const double kWrenchRotFarScale = 0.12;
-const double kWrenchVelEmaAlpha = 0.30;
-const double kWrenchForceLpfAccel = 0.55;
-const double kWrenchForceLpfBrake = 0.75;
-const double kWrenchForceSlewAccel = 1.30;
-const double kWrenchForceSlewBrake = 2.60;
+const double kWrenchRotFarScale = 0.06;
+const double kWrenchVelEmaAlpha = 0.34;
+const double kWrenchForceLpfAccel = 0.54;
+const double kWrenchForceLpfBrake = 0.76;
+const double kWrenchForceSlewAccel = 1.40;
+const double kWrenchForceSlewBrake = 2.65;
 const double kWrenchTorqueSlew = 0.030;
 const double kWrenchCloseTorqueSlew = 0.060;
-const double kWrenchStartRampTime = 0.07;
+const double kWrenchStartRampTime = 0.03;
 const double kWrenchTermGainDist = 0.045;
-const double kWrenchTermAccelGain = 2.30;
-const double kWrenchAvailUpAlpha = 0.10;
+const double kWrenchTermAccelGain = 2.60;
+const double kWrenchAvailUpAlpha = 0.18;
 const double kWrenchHoverKi = 0.80;
 const double kWrenchHoverIntDist = 0.22;
 const double kWrenchHoverIntVel = 0.085;
@@ -1049,6 +1049,17 @@ double fastSimulateRoute(
                 att_tol = std::min(att_tol, cp.roll_bands.front().first * 0.68);
             }
         }
+        const bool has_mk = (sim_mode != "beginners" && cp.has_marker);
+        const double cent_lim = (has_mk && !cp.centering_bands.empty())
+            ? (cp.centering_bands.front().first * 0.66) : 1e9;
+        const double roll_lim = (has_mk && !cp.roll_bands.empty())
+            ? (cp.roll_bands.front().first * 0.66) : 1e9;
+        const geometry_msgs::Quaternion ref_qn = normalizedQuaternion(cp.pose.pose.orientation);
+        const double r_sgn = (ref_qn.w < 0.0) ? -1.0 : 1.0;
+        const double rq0 = r_sgn * ref_qn.x;
+        const double rq1 = r_sgn * ref_qn.y;
+        const double rq2 = r_sgn * ref_qn.z;
+        const double rq3 = r_sgn * ref_qn.w;
 
         double ve0 = 0.0, ve1 = 0.0, ve2 = 0.0;
         bool have_ve = false;
@@ -1106,8 +1117,37 @@ double fastSimulateRoute(
             const double pdz = (m.pz + ve2 * kWrenchNavDelayComp) - tz;
             const double d_proj = std::sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
             double hold_u = 0.0;
-            if (dist <= pos_tol && d_proj <= proj_lim && ang_deg <= att_tol &&
-                sp_ema <= kWrenchVelTol && sp_ang <= kWrenchOmegaTol) {
+            bool in_sc = (dist <= pos_tol && d_proj <= proj_lim && ang_deg <= att_tol &&
+                          sp_ema <= kWrenchVelTol && sp_ang <= kWrenchOmegaTol);
+            if (in_sc && has_mk && (cent_lim < 1e8 || roll_lim < 1e8)) {
+                double vx = cp.marker_position.x - m.px;
+                double vy = cp.marker_position.y - m.py;
+                double vz = cp.marker_position.z - m.pz;
+                const double vn = std::sqrt(vx * vx + vy * vy + vz * vz);
+                if (vn > 1e-12) {
+                    vx /= vn; vy /= vn; vz /= vn;
+                    if (cent_lim < 1e8) {
+                        const double cfx = 1.0 - 2.0 * (m.qy * m.qy + m.qz * m.qz);
+                        const double cfy = 2.0 * (m.qx * m.qy + m.qw * m.qz);
+                        const double cfz = 2.0 * (m.qx * m.qz - m.qw * m.qy);
+                        const double cd = std::max(-1.0, std::min(1.0, cfx * vx + cfy * vy + cfz * vz));
+                        if (std::acos(cd) * rad2deg > cent_lim) {
+                            in_sc = false;
+                        }
+                    }
+                    if (in_sc && roll_lim < 1e8) {
+                        const double m_sgn = (m.qw < 0.0) ? -1.0 : 1.0;
+                        const double t_act = 2.0 * std::atan2(
+                            (m.qx * vx + m.qy * vy + m.qz * vz) * m_sgn, m.qw * m_sgn) * rad2deg;
+                        const double t_ref = 2.0 * std::atan2(
+                            rq0 * vx + rq1 * vy + rq2 * vz, rq3) * rad2deg;
+                        if (wrappedAngleDifference(t_act - t_ref) > roll_lim) {
+                            in_sc = false;
+                        }
+                    }
+                }
+            }
+            if (in_sc) {
                 if (stable_t < 0.0) stable_t = el;
                 const bool fast_c = (dist <= pos_tol * 0.72 && d_proj <= proj_lim * 0.72 &&
                                      ang_deg <= att_tol * 0.75 && sp_ema <= kWrenchFastVelTol);
@@ -1129,10 +1169,11 @@ double fastSimulateRoute(
             double base_tl = kWrenchFanTorqueLimit +
                              (kWrenchFanCloseTorqueLimit - kWrenchFanTorqueLimit) * s_close;
             base_tl += (kWrenchFanFarTorqueLimit - base_tl) * s_far;
-            const double t_tr_e = 2.0 * std::sqrt(std::max(0.02, dist) / 0.030);
+            const double t_tr_e = 2.0 * std::sqrt(std::max(0.02, dist) / 0.036);
             const double t_rot_e = theta / 0.38 + 0.6;
             const double urg = smoothstep(0.75, 1.25, t_rot_e / std::max(0.4, t_tr_e)) *
-                               smoothstep(15.0, 50.0, ang_deg);
+                               std::max(smoothstep(15.0, 50.0, ang_deg),
+                                        smoothstep(0.14, 0.28, sp_ang));
             const double nbr = smoothstep(0.45, 0.75, dist) *
                                (1.0 - smoothstep(0.12, 0.20, std::max(0.0, va)));
             const double boost_e = urg * std::max(stb, nbr);
@@ -1140,7 +1181,9 @@ double fastSimulateRoute(
                 base_tl += (kWrenchFanRotBoostTorqueLimit - base_tl) * boost_e;
             }
             const double s_brk = (1.0 - smoothstep(0.24, 0.42, dist)) * smoothstep(0.08, 0.15, dist) *
-                                 smoothstep(0.03, 0.075, va) * (1.0 - smoothstep(6.0, 18.0, ang_deg));
+                                 smoothstep(0.03, 0.075, va) *
+                                 (1.0 - std::max(smoothstep(6.0, 18.0, ang_deg),
+                                                 smoothstep(0.12, 0.24, sp_ang)));
             const double tl = base_tl + (kWrenchFanBrakeTorqueLimit - base_tl) * s_brk;
             const double t_slew = kWrenchTorqueSlew + (kWrenchCloseTorqueSlew - kWrenchTorqueSlew) * s_close;
 
@@ -1518,6 +1561,14 @@ private:
             position = current_position_;
             orientation = current_orientation_;
         }
+        if (wrench_runtime_ && route.size() >= 5) {
+            std::vector<geometry_msgs::Quaternion> oris;
+            oris.reserve(route.size());
+            for (std::size_t k = 0; k < route.size(); ++k) {
+                oris.push_back(checkpointRouteOrientation(route[k]));
+            }
+            return fastSimulateRoute(position, orientation, route, oris, sim_mode_) * 1.06;
+        }
         double total = 0.0;
         for (std::vector<CheckpointTarget>::const_iterator item = route.begin();
              item != route.end(); ++item) {
@@ -1852,6 +1903,51 @@ private:
                         best_is_base = false;
                         cutoff = cand_sim;
                     }
+                }
+                std::vector<std::size_t> pool_nn(count);
+                for (std::size_t k = 0; k < count; ++k) pool_nn[k] = k;
+                geometry_msgs::Point pos_nn = position;
+                std::vector<std::size_t> nn_order;
+                nn_order.reserve(count);
+                while (!pool_nn.empty()) {
+                    std::size_t best_j = 0;
+                    double best_d = pointDistance(pos_nn, remaining[pool_nn[0]].pose.pose.position);
+                    for (std::size_t j = 1; j < pool_nn.size(); ++j) {
+                        const double d = pointDistance(pos_nn, remaining[pool_nn[j]].pose.pose.position);
+                        if (d < best_d) {
+                            best_d = d;
+                            best_j = j;
+                        }
+                    }
+                    const std::size_t nxt_i = pool_nn[best_j];
+                    nn_order.push_back(nxt_i);
+                    pos_nn = remaining[nxt_i].pose.pose.position;
+                    pool_nn.erase(pool_nn.begin() + static_cast<std::ptrdiff_t>(best_j));
+                }
+                makeRoutePair(nn_order, &cand_items, &cand_oris);
+                const double nn_sim = fastSimulateRoute(
+                    position, orientation, cand_items, cand_oris, sim_mode_, best_sim);
+                if (nn_sim < best_sim - 1e-6) {
+                    best_order = nn_order;
+                    best_sim = nn_sim;
+                    best_is_base = false;
+                }
+                for (int pass = 0; pass < 4; ++pass) {
+                    bool improved = false;
+                    for (std::size_t idx = 0; idx + 1 < count; ++idx) {
+                        std::vector<std::size_t> sw = best_order;
+                        std::swap(sw[idx], sw[idx + 1]);
+                        makeRoutePair(sw, &cand_items, &cand_oris);
+                        const double sw_sim = fastSimulateRoute(
+                            position, orientation, cand_items, cand_oris, sim_mode_, best_sim);
+                        if (sw_sim < best_sim - 1e-6) {
+                            best_order = sw;
+                            best_sim = sw_sim;
+                            best_is_base = false;
+                            improved = true;
+                        }
+                    }
+                    if (!improved) break;
                 }
                 if (!best_is_base && log_route) {
                     ROS_INFO("Closed-loop reranker improved route: %.2f s -> %.2f s",
@@ -2377,11 +2473,12 @@ private:
             double base_tl = kWrenchFanTorqueLimit +
                 (kWrenchFanCloseTorqueLimit - kWrenchFanTorqueLimit) * s_close;
             base_tl += (kWrenchFanFarTorqueLimit - base_tl) * s_far;
-            const double t_tr_e = 2.0 * std::sqrt(std::max(0.02, dist) / 0.030);
+            const double t_tr_e = 2.0 * std::sqrt(std::max(0.02, dist) / 0.036);
             const double t_rot_e = theta / 0.38 + 0.6;
             const double urgency =
                 smoothstep(0.75, 1.25, t_rot_e / std::max(0.4, t_tr_e)) *
-                smoothstep(15.0, 50.0, ang_deg);
+                std::max(smoothstep(15.0, 50.0, ang_deg),
+                         smoothstep(0.14, 0.28, speed_ang));
             const double not_braking =
                 smoothstep(0.45, 0.75, dist) *
                 (1.0 - smoothstep(0.12, 0.20, std::max(0.0, v_along)));
@@ -2391,7 +2488,8 @@ private:
                 (1.0 - smoothstep(0.24, 0.42, dist)) *
                 smoothstep(0.08, 0.15, dist) *
                 smoothstep(0.03, 0.075, v_along) *
-                (1.0 - smoothstep(6.0, 18.0, ang_deg));
+                (1.0 - std::max(smoothstep(6.0, 18.0, ang_deg),
+                                smoothstep(0.12, 0.24, speed_ang)));
             const double torque_limit =
                 base_tl + (kWrenchFanBrakeTorqueLimit - base_tl) * s_brake;
             const double t_slew_now = kWrenchTorqueSlew +

@@ -29,18 +29,18 @@ class UserTemplate:
     WRENCH_FAN_TOTAL_LIMIT = 0.0598
     WRENCH_FAN_FAR_TORQUE_LIMIT = 0.012
     WRENCH_FAN_TORQUE_LIMIT = 0.022
-    WRENCH_FAN_CLOSE_TORQUE_LIMIT = 0.052
+    WRENCH_FAN_CLOSE_TORQUE_LIMIT = 0.045
     WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT = 0.050
     WRENCH_FAN_BRAKE_TORQUE_LIMIT = 0.011
     WRENCH_CONTROL_DT = 0.02
-    LINEAR_MAX_SPEED = 0.64
-    LINEAR_VELOCITY_GAIN = 6.00
-    LINEAR_ACCEL_GAIN = 7.60
-    LINEAR_BRAKE_ACCEL_GAIN = 9.80
-    WRENCH_BRAKE_SAFETY = 0.875
-    WRENCH_ROT_BRAKE_SAFETY = 0.85
-    WRENCH_NAV_DELAY_COMP = 0.190
-    WRENCH_ROT_NAV_DELAY_COMP = 0.200
+    LINEAR_MAX_SPEED = 0.85
+    LINEAR_VELOCITY_GAIN = 7.50
+    LINEAR_ACCEL_GAIN = 9.50
+    LINEAR_BRAKE_ACCEL_GAIN = 12.00
+    WRENCH_BRAKE_SAFETY = 0.950
+    WRENCH_ROT_BRAKE_SAFETY = 0.880
+    WRENCH_NAV_DELAY_COMP = 0.154
+    WRENCH_ROT_NAV_DELAY_COMP = 0.188
     ANGULAR_MAX_SPEED = 1.40
     ANGULAR_RATE_GAIN = 3.30
     ANGULAR_TORQUE_GAIN = 5.80
@@ -51,22 +51,22 @@ class UserTemplate:
     WRENCH_VEL_TOL = 0.070
     WRENCH_OMEGA_TOL = 0.090
     WRENCH_FAST_VEL_TOL = 0.050
-    WRENCH_HOLD_TIME = 0.10
-    WRENCH_FAST_HOLD_TIME = 0.07
+    WRENCH_HOLD_TIME = 0.075
+    WRENCH_FAST_HOLD_TIME = 0.05
     WRENCH_ROT_FAR_DIST = 0.85
     WRENCH_ROT_NEAR_DIST = 0.35
-    WRENCH_ROT_FAR_SCALE = 0.12
-    WRENCH_VEL_EMA_ALPHA = 0.30
-    WRENCH_FORCE_LPF_ACCEL = 0.55
-    WRENCH_FORCE_LPF_BRAKE = 0.75
-    WRENCH_FORCE_SLEW_ACCEL = 1.30
-    WRENCH_FORCE_SLEW_BRAKE = 2.60
+    WRENCH_ROT_FAR_SCALE = 0.06
+    WRENCH_VEL_EMA_ALPHA = 0.34
+    WRENCH_FORCE_LPF_ACCEL = 0.54
+    WRENCH_FORCE_LPF_BRAKE = 0.76
+    WRENCH_FORCE_SLEW_ACCEL = 1.40
+    WRENCH_FORCE_SLEW_BRAKE = 2.65
     WRENCH_TORQUE_SLEW = 0.030
     WRENCH_CLOSE_TORQUE_SLEW = 0.060
-    WRENCH_START_RAMP_TIME = 0.07
+    WRENCH_START_RAMP_TIME = 0.03
     WRENCH_TERM_GAIN_DIST = 0.045
-    WRENCH_TERM_ACCEL_GAIN = 2.30
-    WRENCH_AVAIL_UP_ALPHA = 0.10
+    WRENCH_TERM_ACCEL_GAIN = 2.60
+    WRENCH_AVAIL_UP_ALPHA = 0.18
     WRENCH_HOVER_KI = 0.80
     WRENCH_HOVER_INT_DIST = 0.22
     WRENCH_HOVER_INT_VEL = 0.085
@@ -658,6 +658,11 @@ class UserTemplate:
         if position is None:
             return float('inf')
         orientation = orientation or [0.0, 0.0, 0.0, 1.0]
+        if self._wrench_runtime and len(checkpoints) >= 5:
+            oris = [self._checkpoint_route_orientation(cp) for cp in checkpoints]
+            return self._fast_simulate_route(
+                position, orientation, checkpoints, oris,
+                sim_mode=self._sim_mode) * 1.06
         total = 0.0
         for checkpoint in checkpoints:
             total += self._leg_time(position, orientation, checkpoint)
@@ -1123,6 +1128,20 @@ class UserTemplate:
                     att_tol = min(att_tol, cp['centering_bands'][0][0] * 0.68)
                 if cp['roll_bands']:
                     att_tol = min(att_tol, cp['roll_bands'][0][0] * 0.68)
+            mk = cp.get('marker_position') if sim_mode != 'beginners' else None
+            ref_q = cp.get('quaternion')
+            cent_lim = cp['centering_bands'][0][0] * 0.66 if (mk is not None and cp['centering_bands']) else 1e9
+            roll_lim = cp['roll_bands'][0][0] * 0.66 if (mk is not None and cp['roll_bands']) else 1e9
+            if ref_q is not None:
+                rnq = math.sqrt(sum(v * v for v in ref_q))
+                if rnq > 1e-12:
+                    rq0, rq1, rq2, rq3 = ref_q[0] / rnq, ref_q[1] / rnq, ref_q[2] / rnq, ref_q[3] / rnq
+                else:
+                    rq0, rq1, rq2, rq3 = qg0, qg1, qg2, qg3
+                if rq3 < 0.0:
+                    rq0, rq1, rq2, rq3 = -rq0, -rq1, -rq2, -rq3
+            else:
+                rq0, rq1, rq2, rq3 = qg0, qg1, qg2, qg3
 
             ve0 = ve1 = ve2 = 0.0
             have_ve = False
@@ -1175,8 +1194,27 @@ class UserTemplate:
                 pdy = (mp1 + ve1 * nav_comp) - ty
                 pdz = (mp2 + ve2 * nav_comp) - tz
                 d_proj = math.sqrt(pdx * pdx + pdy * pdy + pdz * pdz)
-                if (dist <= pos_tol and d_proj <= proj_lim and ang_deg <= att_tol and
-                        sp_ema <= cls.WRENCH_VEL_TOL and sp_ang <= cls.WRENCH_OMEGA_TOL):
+                in_sc = (dist <= pos_tol and d_proj <= proj_lim and ang_deg <= att_tol and
+                         sp_ema <= cls.WRENCH_VEL_TOL and sp_ang <= cls.WRENCH_OMEGA_TOL)
+                if in_sc and mk is not None and (cent_lim < 1e8 or roll_lim < 1e8):
+                    vx = mk[0] - mp0; vy = mk[1] - mp1; vz = mk[2] - mp2
+                    vn = math.sqrt(vx * vx + vy * vy + vz * vz)
+                    if vn > 1e-12:
+                        vx /= vn; vy /= vn; vz /= vn
+                        if cent_lim < 1e8:
+                            cfx = 1.0 - 2.0 * (mq1 * mq1 + mq2 * mq2)
+                            cfy = 2.0 * (mq0 * mq1 + mq3 * mq2)
+                            cfz = 2.0 * (mq0 * mq2 - mq3 * mq1)
+                            cd = max(-1.0, min(1.0, cfx * vx + cfy * vy + cfz * vz))
+                            if math.degrees(math.acos(cd)) > cent_lim:
+                                in_sc = False
+                        if in_sc and roll_lim < 1e8:
+                            tx_, ty_, tz_, tw_ = (mq0, mq1, mq2, mq3) if mq3 >= 0.0 else (-mq0, -mq1, -mq2, -mq3)
+                            t_act = math.degrees(2.0 * math.atan2(tx_ * vx + ty_ * vy + tz_ * vz, tw_))
+                            t_ref = math.degrees(2.0 * math.atan2(rq0 * vx + rq1 * vy + rq2 * vz, rq3))
+                            if abs((t_act - t_ref + 180.0) % 360.0 - 180.0) > roll_lim:
+                                in_sc = False
+                if in_sc:
                     if stable_t < 0.0:
                         stable_t = el
                     fast_c = (dist <= pos_tol * 0.72 and d_proj <= proj_lim * 0.72 and
@@ -1196,16 +1234,20 @@ class UserTemplate:
                 base_tl = cls.WRENCH_FAN_TORQUE_LIMIT + (
                     cls.WRENCH_FAN_CLOSE_TORQUE_LIMIT - cls.WRENCH_FAN_TORQUE_LIMIT) * s_close
                 base_tl += (cls.WRENCH_FAN_FAR_TORQUE_LIMIT - base_tl) * s_far
-                t_tr_e = 2.0 * math.sqrt((dist if dist > 0.02 else 0.02) / 0.030)
+                t_tr_e = 2.0 * math.sqrt((dist if dist > 0.02 else 0.02) / 0.036)
                 t_rot_e = theta / 0.38 + 0.6
-                urg = smooth(0.75, 1.25, t_rot_e / (t_tr_e if t_tr_e > 0.4 else 0.4)) * smooth(15.0, 50.0, ang_deg)
+                urg = (
+                    smooth(0.75, 1.25, t_rot_e / (t_tr_e if t_tr_e > 0.4 else 0.4)) *
+                    max(smooth(15.0, 50.0, ang_deg), smooth(0.14, 0.28, sp_ang))
+                )
                 nbr = smooth(0.45, 0.75, dist) * (1.0 - smooth(0.12, 0.20, va if va > 0.0 else 0.0))
                 boost_e = urg * (stb if stb > nbr else nbr)
                 if cls.WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT > base_tl:
                     base_tl += (cls.WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT - base_tl) * boost_e
                 s_brk = (
                     (1.0 - smooth(0.24, 0.42, dist)) * smooth(0.08, 0.15, dist) *
-                    smooth(0.03, 0.075, va) * (1.0 - smooth(6.0, 18.0, ang_deg))
+                    smooth(0.03, 0.075, va) *
+                    (1.0 - max(smooth(6.0, 18.0, ang_deg), smooth(0.12, 0.24, sp_ang)))
                 )
                 tl = base_tl + (cls.WRENCH_FAN_BRAKE_TORQUE_LIMIT - base_tl) * s_brk
                 t_slew = cls.WRENCH_TORQUE_SLEW + (cls.WRENCH_CLOSE_TORQUE_SLEW - cls.WRENCH_TORQUE_SLEW) * s_close
@@ -1438,6 +1480,40 @@ class UserTemplate:
                         best_sim = cand_sim
                         best_is_base = False
                         cutoff = cand_sim
+                pool_nn = list(range(count))
+                pos_nn = current_position
+                nn_order = []
+                while pool_nn:
+                    nxt_i = min(pool_nn, key=lambda idx: self._distance_between(pos_nn, remaining[idx]['position']))
+                    nn_order.append(nxt_i)
+                    pos_nn = remaining[nxt_i]['position']
+                    pool_nn.remove(nxt_i)
+                nn_items = [remaining[i] for i in nn_order] + ([goal] if goal is not None else [])
+                nn_oris = [rem_oris[i] for i in nn_order] + ([goal_ori] if goal_ori is not None else [])
+                nn_sim = self._fast_simulate_route(
+                    current_position, start_orientation, nn_items, nn_oris,
+                    sim_mode=self._sim_mode, cutoff=best_sim)
+                if nn_sim < best_sim - 1e-6:
+                    best_order = nn_order
+                    best_sim = nn_sim
+                    best_is_base = False
+                for _ in range(4):
+                    improved = False
+                    for idx in range(count - 1):
+                        sw = list(best_order)
+                        sw[idx], sw[idx + 1] = sw[idx + 1], sw[idx]
+                        sw_items = [remaining[i] for i in sw] + ([goal] if goal is not None else [])
+                        sw_oris = [rem_oris[i] for i in sw] + ([goal_ori] if goal_ori is not None else [])
+                        sw_sim = self._fast_simulate_route(
+                            current_position, start_orientation, sw_items, sw_oris,
+                            sim_mode=self._sim_mode, cutoff=best_sim)
+                        if sw_sim < best_sim - 1e-6:
+                            best_order = sw
+                            best_sim = sw_sim
+                            best_is_base = False
+                            improved = True
+                    if not improved:
+                        break
                 if not best_is_base and log_route:
                     rospy.loginfo('Closed-loop reranker improved route: %.2f s -> %.2f s',
                                   curr_sim, best_sim)
@@ -1745,11 +1821,11 @@ class UserTemplate:
                 base_tl = self.WRENCH_FAN_TORQUE_LIMIT + (
                     self.WRENCH_FAN_CLOSE_TORQUE_LIMIT - self.WRENCH_FAN_TORQUE_LIMIT) * s_close
                 base_tl = base_tl + (self.WRENCH_FAN_FAR_TORQUE_LIMIT - base_tl) * s_far
-                t_tr_e = 2.0 * math.sqrt(max(0.02, dist) / 0.030)
+                t_tr_e = 2.0 * math.sqrt(max(0.02, dist) / 0.036)
                 t_rot_e = theta / 0.38 + 0.6
                 urgency = (
                     self._smoothstep(0.75, 1.25, t_rot_e / max(0.4, t_tr_e)) *
-                    self._smoothstep(15.0, 50.0, ang_deg)
+                    max(self._smoothstep(15.0, 50.0, ang_deg), self._smoothstep(0.14, 0.28, speed_ang))
                 )
                 not_braking = (
                     self._smoothstep(0.45, 0.75, dist) *
@@ -1761,7 +1837,7 @@ class UserTemplate:
                     (1.0 - self._smoothstep(0.24, 0.42, dist)) *
                     self._smoothstep(0.08, 0.15, dist) *
                     self._smoothstep(0.03, 0.075, v_along) *
-                    (1.0 - self._smoothstep(6.0, 18.0, ang_deg))
+                    (1.0 - max(self._smoothstep(6.0, 18.0, ang_deg), self._smoothstep(0.12, 0.24, speed_ang)))
                 )
                 torque_limit = base_tl + (self.WRENCH_FAN_BRAKE_TORQUE_LIMIT - base_tl) * s_brake
                 t_slew_now = self.WRENCH_TORQUE_SLEW + (
