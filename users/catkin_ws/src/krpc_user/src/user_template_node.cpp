@@ -36,6 +36,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -44,6 +45,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -947,6 +949,62 @@ double scoreRouteSequence(
     return tot;
 }
 
+enum RouteMode {
+    kRouteLinear = 0,
+    kRouteSvd = 1
+};
+
+struct Stage1PlanResult {
+    std::vector<std::size_t> base_order;
+    double sig[3];
+    double basis[3][3];
+    RouteMode route_mode;
+};
+
+struct AsyncRouteRefiner {
+    std::atomic<bool> cancel;
+    std::atomic<bool> done;
+    std::mutex mutex;
+    std::vector<CheckpointTarget> best_route;
+    bool has_best;
+    std::chrono::steady_clock::time_point wall_start;
+    double sim_start;
+    std::thread worker;
+    std::mutex* state_mutex;
+    std::atomic<bool>** active_cancel_slot;
+
+    AsyncRouteRefiner(std::mutex* owner_mutex, std::atomic<bool>** cancel_slot)
+        : cancel(false), done(false), has_best(false),
+          wall_start(std::chrono::steady_clock::now()),
+          sim_start(0.0), state_mutex(owner_mutex), active_cancel_slot(cancel_slot) {}
+
+    ~AsyncRouteRefiner() { stop(); }
+
+    void stop() {
+        cancel.store(true);
+        if (worker.joinable()) worker.join();
+        if (state_mutex && active_cancel_slot) {
+            std::lock_guard<std::mutex> lock(*state_mutex);
+            if (*active_cancel_slot == &cancel) {
+                *active_cancel_slot = nullptr;
+            }
+        }
+    }
+};
+
+inline RouteMode classifyRouteMode(const double sig[3], std::size_t count) {
+    if (count <= 2) return kRouteLinear;
+    const double r_perp = std::sqrt(
+        (sig[1] * sig[1] + sig[2] * sig[2]) /
+        static_cast<double>(std::max<std::size_t>(1, count)));
+    const double ratio_12 = sig[0] / std::max(1e-6, sig[1]);
+    return (r_perp <= 0.30 || ratio_12 >= 6.5) ? kRouteLinear : kRouteSvd;
+}
+
+inline const char* routeModeName(RouteMode mode) {
+    return (mode == kRouteLinear) ? "linear" : "svd";
+}
+
 std::vector<std::vector<std::size_t> > generateRouteCandidates(
         const geometry_msgs::Point& start_pos,
         const geometry_msgs::Quaternion& start_ori,
@@ -956,7 +1014,10 @@ std::vector<std::vector<std::size_t> > generateRouteCandidates(
         const geometry_msgs::Quaternion& goal_ori,
         const std::vector<std::size_t>& base_order,
         std::size_t max_cands,
-        const PhysLegTables* phys_tables_ptr = nullptr) {
+        const PhysLegTables* phys_tables_ptr = nullptr,
+        const double* sig_in = nullptr,
+        const double (*basis_in)[3] = nullptr,
+        const RouteMode* mode_in = nullptr) {
     const std::size_t count = remaining.size();
     std::vector<geometry_msgs::Point> rem_pos(count);
     for (std::size_t i = 0; i < count; ++i) {
@@ -967,8 +1028,15 @@ std::vector<std::vector<std::size_t> > generateRouteCandidates(
 
     double sig[3];
     double basis[3][3];
-    computeRouteSvdBasis(start_pos, rem_pos, goal_pos, sig, basis);
-    const double ratio_12 = std::min(6.0, sig[0] / std::max(0.25, sig[1]));
+    if (sig_in != nullptr && basis_in != nullptr) {
+        for (int r = 0; r < 3; ++r) {
+            sig[r] = sig_in[r];
+            for (int c = 0; c < 3; ++c) basis[r][c] = basis_in[r][c];
+        }
+    } else {
+        computeRouteSvdBasis(start_pos, rem_pos, goal_pos, sig, basis);
+    }
+    const RouteMode route_mode = mode_in ? *mode_in : classifyRouteMode(sig, count);
     std::vector<std::array<double, 3> > z_pts(count);
     for (std::size_t i = 0; i < count; ++i) {
         const double d[3] = {
@@ -1016,89 +1084,114 @@ std::vector<std::vector<std::size_t> > generateRouteCandidates(
             return pointDistance(p1, p2) / 0.38 + 0.55 * ang;
         });
 
-    const double lat_scale = 0.25 * std::min(2.0, std::max(0.5, ratio_12 / 3.0));
-    std::vector<double> svd_sc(count);
-    std::vector<double> svd_ec(count, 0.0);
-    std::vector<std::vector<double> > svd_lc(count, std::vector<double>(count, 0.0));
-    for (std::size_t i = 0; i < count; ++i) {
-        svd_sc[i] = p_start[i] + lat_scale * std::sqrt(z_pts[i][1] * z_pts[i][1] + z_pts[i][2] * z_pts[i][2]);
-        if (goal_pos) {
-            const double dy = z_goal[1] - z_pts[i][1];
-            const double dz = z_goal[2] - z_pts[i][2];
-            svd_ec[i] = p_end[i] + lat_scale * std::sqrt(dy * dy + dz * dz);
-        }
-        for (std::size_t j = 0; j < count; ++j) {
-            if (i != j) {
-                const double dy = z_pts[j][1] - z_pts[i][1];
-                const double dz = z_pts[j][2] - z_pts[i][2];
-                svd_lc[i][j] = p_leg[i][j] + lat_scale * std::sqrt(dy * dy + dz * dz);
-            }
-        }
-    }
-    const std::vector<std::size_t> order_svd_dp = solveTspOrder(count, svd_sc, svd_lc, svd_ec);
-
-    std::vector<std::size_t> pool_svd(count);
-    for (std::size_t k = 0; k < count; ++k) pool_svd[k] = k;
-    std::vector<std::size_t> order_svd_fwd;
-    order_svd_fwd.reserve(count);
-    geometry_msgs::Point p_cur = start_pos;
-    std::array<double, 3> z_cur = {{0.0, 0.0, 0.0}};
-    while (!pool_svd.empty()) {
-        std::size_t best_j = 0;
-        double best_c = std::numeric_limits<double>::infinity();
-        for (std::size_t j = 0; j < pool_svd.size(); ++j) {
-            const std::size_t i = pool_svd[j];
-            const double d = pointDistance(p_cur, rem_pos[i]);
-            const double dz1 = z_pts[i][0] - z_cur[0];
-            const double dy = z_pts[i][1] - z_cur[1];
-            const double dz = z_pts[i][2] - z_cur[2];
-            const double dlat = std::sqrt(dy * dy + dz * dz);
-            const double c = d + (dz1 < -0.20 ? 1.6 * (-dz1) : 0.0) + 0.35 * dlat;
-            if (c < best_c) {
-                best_c = c;
-                best_j = j;
-            }
-        }
-        const std::size_t best_i = pool_svd[best_j];
-        order_svd_fwd.push_back(best_i);
-        p_cur = rem_pos[best_i];
-        z_cur = z_pts[best_i];
-        pool_svd.erase(pool_svd.begin() + static_cast<std::ptrdiff_t>(best_j));
-    }
-
-    std::vector<std::size_t> order_svd_strict(count);
-    for (std::size_t k = 0; k < count; ++k) order_svd_strict[k] = k;
-    std::sort(order_svd_strict.begin(), order_svd_strict.end(),
-              [&](std::size_t a, std::size_t b) {
-                  const long long ba = static_cast<long long>(std::floor(z_pts[a][0] * 10.0 + 0.5));
-                  const long long bb = static_cast<long long>(std::floor(z_pts[b][0] * 10.0 + 0.5));
-                  if (ba != bb) return ba < bb;
-                  const double ra = z_pts[a][1] * z_pts[a][1] + z_pts[a][2] * z_pts[a][2];
-                  const double rb = z_pts[b][1] * z_pts[b][1] + z_pts[b][2] * z_pts[b][2];
-                  if (ra != rb) return ra < rb;
-                  return a < b;
-              });
-
     std::vector<std::size_t> rev_base(base_order.rbegin(), base_order.rend());
     std::vector<std::size_t> rev_phys(order_phys.rbegin(), order_phys.rend());
     std::vector<std::vector<std::size_t> > seeds;
     std::set<std::vector<std::size_t> > seen;
-    const std::vector<std::size_t>* seed_ptrs[9] = {
-        &base_order, &rev_base, &order_phys, &rev_phys, &order_dist, &order_iso,
-        &order_svd_dp, &order_svd_fwd, &order_svd_strict
-    };
-    for (int k = 0; k < 9; ++k) {
-        if (seen.insert(*seed_ptrs[k]).second) {
-            seeds.push_back(*seed_ptrs[k]);
+    std::vector<std::vector<std::size_t> > expand_bases;
+
+    if (route_mode == kRouteLinear) {
+        std::vector<std::size_t> order_lin_fwd(count);
+        for (std::size_t k = 0; k < count; ++k) order_lin_fwd[k] = k;
+        std::sort(order_lin_fwd.begin(), order_lin_fwd.end(),
+                  [&](std::size_t a, std::size_t b) {
+                      if (z_pts[a][0] != z_pts[b][0]) return z_pts[a][0] < z_pts[b][0];
+                      return a < b;
+                  });
+        std::vector<std::size_t> order_lin_rev(order_lin_fwd.rbegin(), order_lin_fwd.rend());
+        const std::vector<std::size_t>* lin_seeds[8] = {
+            &base_order, &rev_base, &order_phys, &rev_phys,
+            &order_lin_fwd, &order_lin_rev, &order_dist, &order_iso
+        };
+        for (int k = 0; k < 8; ++k) {
+            if (seen.insert(*lin_seeds[k]).second) seeds.push_back(*lin_seeds[k]);
         }
+        expand_bases.push_back(base_order);
+        expand_bases.push_back(rev_base);
+        expand_bases.push_back(order_phys);
+        expand_bases.push_back(order_lin_fwd);
+    } else {
+        const double ratio_12 = std::min(6.0, sig[0] / std::max(0.25, sig[1]));
+        const double lat_scale = 0.25 * std::min(2.0, std::max(0.5, ratio_12 / 3.0));
+        std::vector<double> svd_sc(count);
+        std::vector<double> svd_ec(count, 0.0);
+        std::vector<std::vector<double> > svd_lc(count, std::vector<double>(count, 0.0));
+        for (std::size_t i = 0; i < count; ++i) {
+            svd_sc[i] = p_start[i] + lat_scale * std::sqrt(z_pts[i][1] * z_pts[i][1] + z_pts[i][2] * z_pts[i][2]);
+            if (goal_pos) {
+                const double dy = z_goal[1] - z_pts[i][1];
+                const double dz = z_goal[2] - z_pts[i][2];
+                svd_ec[i] = p_end[i] + lat_scale * std::sqrt(dy * dy + dz * dz);
+            }
+            for (std::size_t j = 0; j < count; ++j) {
+                if (i != j) {
+                    const double dy = z_pts[j][1] - z_pts[i][1];
+                    const double dz = z_pts[j][2] - z_pts[i][2];
+                    svd_lc[i][j] = p_leg[i][j] + lat_scale * std::sqrt(dy * dy + dz * dz);
+                }
+            }
+        }
+        const std::vector<std::size_t> order_svd_dp = solveTspOrder(count, svd_sc, svd_lc, svd_ec);
+
+        std::vector<std::size_t> pool_svd(count);
+        for (std::size_t k = 0; k < count; ++k) pool_svd[k] = k;
+        std::vector<std::size_t> order_svd_fwd;
+        order_svd_fwd.reserve(count);
+        geometry_msgs::Point p_cur = start_pos;
+        std::array<double, 3> z_cur = {{0.0, 0.0, 0.0}};
+        while (!pool_svd.empty()) {
+            std::size_t best_j = 0;
+            double best_c = std::numeric_limits<double>::infinity();
+            for (std::size_t j = 0; j < pool_svd.size(); ++j) {
+                const std::size_t i = pool_svd[j];
+                const double d = pointDistance(p_cur, rem_pos[i]);
+                const double dz1 = z_pts[i][0] - z_cur[0];
+                const double dy = z_pts[i][1] - z_cur[1];
+                const double dz = z_pts[i][2] - z_cur[2];
+                const double dlat = std::sqrt(dy * dy + dz * dz);
+                const double c = d + (dz1 < -0.20 ? 1.6 * (-dz1) : 0.0) + 0.35 * dlat;
+                if (c < best_c) {
+                    best_c = c;
+                    best_j = j;
+                }
+            }
+            const std::size_t best_i = pool_svd[best_j];
+            order_svd_fwd.push_back(best_i);
+            p_cur = rem_pos[best_i];
+            z_cur = z_pts[best_i];
+            pool_svd.erase(pool_svd.begin() + static_cast<std::ptrdiff_t>(best_j));
+        }
+
+        std::vector<std::size_t> order_svd_strict(count);
+        for (std::size_t k = 0; k < count; ++k) order_svd_strict[k] = k;
+        std::sort(order_svd_strict.begin(), order_svd_strict.end(),
+                  [&](std::size_t a, std::size_t b) {
+                      const long long ba = static_cast<long long>(std::floor(z_pts[a][0] * 10.0 + 0.5));
+                      const long long bb = static_cast<long long>(std::floor(z_pts[b][0] * 10.0 + 0.5));
+                      if (ba != bb) return ba < bb;
+                      const double ra = z_pts[a][1] * z_pts[a][1] + z_pts[a][2] * z_pts[a][2];
+                      const double rb = z_pts[b][1] * z_pts[b][1] + z_pts[b][2] * z_pts[b][2];
+                      if (ra != rb) return ra < rb;
+                      return a < b;
+                  });
+
+        const std::vector<std::size_t>* svd_seeds[9] = {
+            &base_order, &rev_base, &order_phys, &rev_phys, &order_dist, &order_iso,
+            &order_svd_dp, &order_svd_fwd, &order_svd_strict
+        };
+        for (int k = 0; k < 9; ++k) {
+            if (seen.insert(*svd_seeds[k]).second) seeds.push_back(*svd_seeds[k]);
+        }
+        expand_bases.push_back(base_order);
+        expand_bases.push_back(rev_base);
+        expand_bases.push_back(order_phys);
+        expand_bases.push_back(order_svd_dp);
+        expand_bases.push_back(order_svd_fwd);
     }
 
     std::vector<std::pair<double, std::vector<std::size_t> > > neighbors;
-    const std::vector<std::size_t>* expand_ptrs[5] = {
-        &base_order, &rev_base, &order_phys, &order_svd_dp, &order_svd_fwd
-    };
-    for (int b = 0; b < 5; ++b) {
-        const std::vector<std::size_t>& seed = *expand_ptrs[b];
+    for (std::size_t b = 0; b < expand_bases.size(); ++b) {
+        const std::vector<std::size_t>& seed = expand_bases[b];
         const std::size_t m = seed.size();
         for (std::size_t i = 0; i + 1 < m; ++i) {
             for (std::size_t j = i + 1; j < m; ++j) {
@@ -1650,6 +1743,7 @@ public:
           command_client_("/ctl/command", true),
           checkpoint_client_("/event/checkpoint_passed", true),
           stop_requested_(false),
+          active_refine_cancel_(nullptr),
           action_active_(false),
           command_safe_(true),
           checkpoint_safe_(true),
@@ -1712,6 +1806,7 @@ private:
     ros::ServiceClient checkpoints_;
     std::mutex state_mutex_;
     std::atomic<bool> stop_requested_;
+    std::atomic<bool>* active_refine_cancel_;
     bool action_active_;
     bool command_safe_;
     bool checkpoint_safe_;
@@ -1822,7 +1917,7 @@ private:
             checkpoint.pose.pose.orientation);
     }
 
-    double estimateRouteTime(const std::vector<CheckpointTarget>& route) {
+    double estimateRouteTime(const std::vector<CheckpointTarget>& route, bool use_rollout = true) {
         geometry_msgs::Point position;
         geometry_msgs::Quaternion orientation;
         {
@@ -1831,7 +1926,7 @@ private:
             position = current_position_;
             orientation = current_orientation_;
         }
-        if (wrench_runtime_ && route.size() >= 5) {
+        if (use_rollout && wrench_runtime_ && route.size() >= 5) {
             std::vector<geometry_msgs::Quaternion> oris;
             oris.reserve(route.size());
             for (std::size_t k = 0; k < route.size(); ++k) {
@@ -2046,9 +2141,276 @@ private:
         return false;
     }
 
-    std::vector<CheckpointTarget> planShortRoute(
-        const std::vector<CheckpointTarget>& checkpoints, int goalpoint_id,
-        bool log_route = true) {
+    static Stage1PlanResult planStage1Selection(
+            const geometry_msgs::Point& start_pos,
+            const geometry_msgs::Quaternion& start_ori,
+            const std::vector<CheckpointTarget>& remaining,
+            const std::vector<geometry_msgs::Quaternion>& rem_oris,
+            const CheckpointTarget* goal,
+            const geometry_msgs::Quaternion& goal_ori,
+            bool use_wrench,
+            double* best_cost_out = nullptr) {
+        const std::size_t count = remaining.size();
+        std::vector<double> start_costs(count);
+        std::vector<double> end_costs(count, 0.0);
+        std::vector<std::vector<double> > leg(count, std::vector<double>(count, 0.0));
+        std::vector<geometry_msgs::Point> rem_pos(count);
+        for (std::size_t a = 0; a < count; ++a) {
+            rem_pos[a] = remaining[a].pose.pose.position;
+            start_costs[a] = legTime(start_pos, start_ori, rem_pos[a], rem_oris[a], use_wrench);
+            if (goal) {
+                end_costs[a] = legTime(rem_pos[a], rem_oris[a],
+                                       goal->pose.pose.position, goal_ori, use_wrench);
+            }
+            for (std::size_t b = 0; b < count; ++b) {
+                if (a != b) {
+                    leg[a][b] = legTime(rem_pos[a], rem_oris[a],
+                                        remaining[b].pose.pose.position, rem_oris[b], use_wrench);
+                }
+            }
+        }
+        std::vector<std::vector<double> > fallback_dists;
+        const std::vector<std::vector<double> >* fallback_ptr = nullptr;
+        if (count > kExactRouteLimit) {
+            fallback_dists.assign(count, std::vector<double>(count, 0.0));
+            for (std::size_t a = 0; a < count; ++a) {
+                for (std::size_t b = 0; b < count; ++b) {
+                    if (a != b) fallback_dists[a][b] = pointDistance(rem_pos[a], rem_pos[b]);
+                }
+            }
+            fallback_ptr = &fallback_dists;
+        }
+        Stage1PlanResult res;
+        res.base_order = solveTspOrder(count, start_costs, leg, end_costs, best_cost_out, fallback_ptr);
+        const geometry_msgs::Point* goal_pos = goal ? &goal->pose.pose.position : nullptr;
+        computeRouteSvdBasis(start_pos, rem_pos, goal_pos, res.sig, res.basis);
+        res.route_mode = classifyRouteMode(res.sig, count);
+        return res;
+    }
+
+    template <typename ImproveCb>
+    static bool refineRouteRollouts(
+            const geometry_msgs::Point& position,
+            const geometry_msgs::Quaternion& orientation,
+            const std::vector<CheckpointTarget>& remaining,
+            const std::vector<geometry_msgs::Quaternion>& route_orientation,
+            const CheckpointTarget* goal_ptr,
+            const geometry_msgs::Quaternion& goal_orientation,
+            const Stage1PlanResult& s1,
+            const std::string& sim_mode,
+            std::vector<std::size_t>* best_order_io,
+            double* curr_sim_out,
+            double* best_sim_out,
+            bool* best_is_base_out,
+            const std::atomic<bool>* cancel_flag,
+            bool yield_thread,
+            ImproveCb on_improve) {
+        const std::size_t count = remaining.size();
+        std::vector<geometry_msgs::Point> rem_pos(count);
+        for (std::size_t k = 0; k < count; ++k) {
+            rem_pos[k] = remaining[k].pose.pose.position;
+        }
+        const geometry_msgs::Point* goal_pos = goal_ptr ? &goal_ptr->pose.pose.position : nullptr;
+        const geometry_msgs::Quaternion* goal_ori_ptr = goal_ptr ? &goal_orientation : nullptr;
+        const PhysLegTables phys_tables = computePhysLegTables(
+            position, orientation, rem_pos, route_orientation, goal_pos, goal_ori_ptr);
+        const std::vector<std::vector<std::size_t> > cands = generateRouteCandidates(
+            position, orientation, remaining, route_orientation,
+            goal_ptr, goal_orientation, s1.base_order, kRouteRolloutCandidates,
+            &phys_tables, s1.sig, s1.basis, &s1.route_mode);
+
+        const auto should_stop = [&]() -> bool {
+            if (cancel_flag && cancel_flag->load()) return true;
+            if (yield_thread) std::this_thread::yield();
+            return cancel_flag && cancel_flag->load();
+        };
+
+        std::vector<std::size_t> best_order = cands[0];
+        if (should_stop()) {
+            *best_order_io = best_order;
+            *curr_sim_out = 0.0;
+            *best_sim_out = 0.0;
+            *best_is_base_out = true;
+            return true;
+        }
+
+        const auto makeRoutePair = [&](const std::vector<std::size_t>& ord,
+                                       std::vector<CheckpointTarget>* items_out,
+                                       std::vector<geometry_msgs::Quaternion>* oris_out) {
+            items_out->clear();
+            oris_out->clear();
+            items_out->reserve(ord.size() + (goal_ptr ? 1 : 0));
+            oris_out->reserve(ord.size() + (goal_ptr ? 1 : 0));
+            for (std::size_t k = 0; k < ord.size(); ++k) {
+                items_out->push_back(remaining[ord[k]]);
+                oris_out->push_back(route_orientation[ord[k]]);
+            }
+            if (goal_ptr) {
+                items_out->push_back(*goal_ptr);
+                oris_out->push_back(goal_orientation);
+            }
+        };
+
+        std::vector<CheckpointTarget> cand_items;
+        std::vector<geometry_msgs::Quaternion> cand_oris;
+        makeRoutePair(cands[0], &cand_items, &cand_oris);
+        const double curr_sim = fastSimulateRoute(
+            position, orientation, cand_items, cand_oris, sim_mode);
+        double best_sim = curr_sim;
+        bool best_is_base = true;
+        on_improve(best_order, curr_sim, best_sim);
+
+        double cutoff = (curr_sim >= 900.0) ? curr_sim : (curr_sim - kRouteRolloutSwitchMargin);
+        for (std::size_t c = 1; c < cands.size(); ++c) {
+            if (should_stop()) {
+                *best_order_io = best_order;
+                *curr_sim_out = curr_sim;
+                *best_sim_out = best_sim;
+                *best_is_base_out = best_is_base;
+                return true;
+            }
+            makeRoutePair(cands[c], &cand_items, &cand_oris);
+            const double cand_sim = fastSimulateRoute(
+                position, orientation, cand_items, cand_oris, sim_mode, cutoff);
+            if (cand_sim < cutoff) {
+                best_order = cands[c];
+                best_sim = cand_sim;
+                best_is_base = false;
+                cutoff = cand_sim;
+                on_improve(best_order, curr_sim, best_sim);
+            }
+        }
+
+        if (should_stop()) {
+            *best_order_io = best_order;
+            *curr_sim_out = curr_sim;
+            *best_sim_out = best_sim;
+            *best_is_base_out = best_is_base;
+            return true;
+        }
+        std::vector<std::size_t> pool_nn(count);
+        for (std::size_t k = 0; k < count; ++k) pool_nn[k] = k;
+        geometry_msgs::Point pos_nn = position;
+        std::vector<std::size_t> nn_order;
+        nn_order.reserve(count);
+        while (!pool_nn.empty()) {
+            std::size_t best_j = 0;
+            double best_d = pointDistance(pos_nn, remaining[pool_nn[0]].pose.pose.position);
+            for (std::size_t j = 1; j < pool_nn.size(); ++j) {
+                const double d = pointDistance(pos_nn, remaining[pool_nn[j]].pose.pose.position);
+                if (d < best_d) {
+                    best_d = d;
+                    best_j = j;
+                }
+            }
+            const std::size_t nxt_i = pool_nn[best_j];
+            nn_order.push_back(nxt_i);
+            pos_nn = remaining[nxt_i].pose.pose.position;
+            pool_nn.erase(pool_nn.begin() + static_cast<std::ptrdiff_t>(best_j));
+        }
+        makeRoutePair(nn_order, &cand_items, &cand_oris);
+        const double nn_sim = fastSimulateRoute(
+            position, orientation, cand_items, cand_oris, sim_mode, best_sim);
+        if (nn_sim < best_sim - 1e-6) {
+            best_order = nn_order;
+            best_sim = nn_sim;
+            best_is_base = false;
+            on_improve(best_order, curr_sim, best_sim);
+        }
+
+        std::set<std::vector<std::size_t> > seen_pol;
+        seen_pol.insert(best_order);
+        for (int pass = 0; pass < kRoutePolishPasses; ++pass) {
+            std::vector<std::pair<double, std::vector<std::size_t> > > neigh;
+            for (int k_len = 1; k_len <= 2; ++k_len) {
+                const std::size_t kl = static_cast<std::size_t>(k_len);
+                if (count < kl) continue;
+                for (std::size_t i = 0; i + kl <= count; ++i) {
+                    std::vector<std::size_t> rest;
+                    rest.reserve(count - kl);
+                    for (std::size_t t = 0; t < i; ++t) rest.push_back(best_order[t]);
+                    for (std::size_t t = i + kl; t < count; ++t) rest.push_back(best_order[t]);
+                    for (std::size_t j = 0; j <= rest.size(); ++j) {
+                        std::vector<std::size_t> cand;
+                        cand.reserve(count);
+                        for (std::size_t t = 0; t < j; ++t) cand.push_back(rest[t]);
+                        for (std::size_t t = 0; t < kl; ++t) cand.push_back(best_order[i + t]);
+                        for (std::size_t t = j; t < rest.size(); ++t) cand.push_back(rest[t]);
+                        if (seen_pol.insert(cand).second) {
+                            neigh.push_back(std::make_pair(
+                                scoreRouteSequence(cand, position, rem_pos, goal_pos, phys_tables),
+                                cand));
+                        }
+                    }
+                }
+            }
+            for (std::size_t i = 0; i + 1 < count; ++i) {
+                for (std::size_t j = i + 2; j <= count; ++j) {
+                    std::vector<std::size_t> cand = best_order;
+                    std::reverse(cand.begin() + static_cast<std::ptrdiff_t>(i),
+                                 cand.begin() + static_cast<std::ptrdiff_t>(j));
+                    if (seen_pol.insert(cand).second) {
+                        neigh.push_back(std::make_pair(
+                            scoreRouteSequence(cand, position, rem_pos, goal_pos, phys_tables),
+                            cand));
+                    }
+                }
+            }
+            std::sort(neigh.begin(), neigh.end());
+            bool improved = false;
+            const std::size_t k_lim = std::min(kRoutePolishTopK, neigh.size());
+            for (std::size_t k = 0; k < k_lim; ++k) {
+                if (should_stop()) {
+                    *best_order_io = best_order;
+                    *curr_sim_out = curr_sim;
+                    *best_sim_out = best_sim;
+                    *best_is_base_out = best_is_base;
+                    return true;
+                }
+                makeRoutePair(neigh[k].second, &cand_items, &cand_oris);
+                const double cand_sim = fastSimulateRoute(
+                    position, orientation, cand_items, cand_oris, sim_mode, best_sim);
+                if (cand_sim < best_sim - 1e-4) {
+                    best_order = neigh[k].second;
+                    best_sim = cand_sim;
+                    best_is_base = false;
+                    improved = true;
+                    on_improve(best_order, curr_sim, best_sim);
+                }
+            }
+            if (!improved) break;
+        }
+        *best_order_io = best_order;
+        *curr_sim_out = curr_sim;
+        *best_sim_out = best_sim;
+        *best_is_base_out = best_is_base;
+        return false;
+    }
+
+    static std::vector<CheckpointTarget> splitCheckpointsForGoal(
+            const std::vector<CheckpointTarget>& checkpoints,
+            int goalpoint_id,
+            const CheckpointTarget** goal_out,
+            std::vector<CheckpointTarget>* remaining_out) {
+        const std::vector<CheckpointTarget>::const_iterator goal_it = std::find_if(
+            checkpoints.begin(), checkpoints.end(), [goalpoint_id](const CheckpointTarget& item) {
+                return goalpoint_id >= 0 && item.id == goalpoint_id;
+            });
+        const CheckpointTarget* goal_ptr = (goal_it != checkpoints.end()) ? &(*goal_it) : nullptr;
+        remaining_out->clear();
+        remaining_out->reserve(checkpoints.size());
+        for (std::vector<CheckpointTarget>::const_iterator item = checkpoints.begin();
+             item != checkpoints.end(); ++item) {
+            if (!goal_ptr || item->id != goalpoint_id) remaining_out->push_back(*item);
+        }
+        if (goal_out) *goal_out = goal_ptr;
+        return *remaining_out;
+    }
+
+    std::vector<CheckpointTarget> planInitialRoute(
+            const std::vector<CheckpointTarget>& checkpoints, int goalpoint_id,
+            bool log_route = true) {
+        const std::chrono::steady_clock::time_point t_start = std::chrono::steady_clock::now();
         geometry_msgs::Point position;
         geometry_msgs::Quaternion orientation;
         bool have_navigation = false;
@@ -2058,19 +2420,73 @@ private:
             orientation = current_orientation_;
             have_navigation = have_navigation_;
         }
-        const std::vector<CheckpointTarget>::const_iterator goal_it = std::find_if(
-            checkpoints.begin(), checkpoints.end(), [goalpoint_id](const CheckpointTarget& item) {
-                return goalpoint_id >= 0 && item.id == goalpoint_id;
-            });
-        const bool has_goal = goal_it != checkpoints.end();
-        // Reserve the configured gold goal as the final route point.
+        const CheckpointTarget* goal_ptr = nullptr;
         std::vector<CheckpointTarget> remaining;
-        for (std::vector<CheckpointTarget>::const_iterator item = checkpoints.begin();
-             item != checkpoints.end(); ++item) {
-            if (!has_goal || item->id != goalpoint_id) remaining.push_back(*item);
+        splitCheckpointsForGoal(checkpoints, goalpoint_id, &goal_ptr, &remaining);
+        if (!goal_ptr && goalpoint_id >= 0) {
+            ROS_WARN("Goal checkpoint %d is missing from the checkpoint list", goalpoint_id);
         }
         std::vector<CheckpointTarget> route;
         route.reserve(checkpoints.size());
+        RouteMode route_mode = kRouteLinear;
+        if (remaining.empty()) {
+            // Only Goal remains.
+        } else if (!have_navigation) {
+            ROS_WARN("Navigation pose not ready; visiting checkpoints by ID");
+            route = remaining;
+        } else {
+            const std::size_t count = remaining.size();
+            std::vector<geometry_msgs::Quaternion> route_orientation(count);
+            for (std::size_t a = 0; a < count; ++a) {
+                route_orientation[a] = checkpointRouteOrientation(remaining[a]);
+            }
+            const geometry_msgs::Quaternion goal_orientation =
+                goal_ptr ? checkpointRouteOrientation(*goal_ptr) : geometry_msgs::Quaternion();
+            const Stage1PlanResult s1 = planStage1Selection(
+                position, orientation, remaining, route_orientation,
+                goal_ptr, goal_orientation, wrench_runtime_);
+            route_mode = s1.route_mode;
+            for (std::size_t k = 0; k < s1.base_order.size(); ++k) {
+                route.push_back(remaining[s1.base_order[k]]);
+            }
+        }
+        if (goal_ptr) route.push_back(*goal_ptr);
+        if (log_route) {
+            const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_start).count();
+            std::ostringstream route_ids;
+            for (std::size_t index = 0; index < route.size(); ++index) {
+                if (index) route_ids << ", ";
+                route_ids << route[index].id;
+            }
+            ROS_INFO("Stage-1 route [mode=%s, %.1f ms] (%lu checkpoints): %s",
+                     routeModeName(route_mode), elapsed_ms,
+                     static_cast<unsigned long>(route.size()), route_ids.str().c_str());
+        }
+        return route;
+    }
+
+    std::vector<CheckpointTarget> planShortRoute(
+            const std::vector<CheckpointTarget>& checkpoints, int goalpoint_id,
+            bool log_route = true) {
+        geometry_msgs::Point position;
+        geometry_msgs::Quaternion orientation;
+        bool have_navigation = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            position = current_position_;
+            orientation = current_orientation_;
+            have_navigation = have_navigation_;
+        }
+        const CheckpointTarget* goal_ptr = nullptr;
+        std::vector<CheckpointTarget> remaining;
+        splitCheckpointsForGoal(checkpoints, goalpoint_id, &goal_ptr, &remaining);
+        if (!goal_ptr && goalpoint_id >= 0) {
+            ROS_WARN("Goal checkpoint %d is missing from the checkpoint list", goalpoint_id);
+        }
+        std::vector<CheckpointTarget> route;
+        route.reserve(checkpoints.size());
+        RouteMode route_mode = kRouteLinear;
 
         if (remaining.empty()) {
             // No checkpoints remain.
@@ -2080,196 +2496,34 @@ private:
         } else {
             const std::size_t count = remaining.size();
             std::vector<geometry_msgs::Quaternion> route_orientation(count);
-            std::vector<double> start_costs(count);
-            std::vector<double> end_costs(count, 0.0);
-            std::vector<std::vector<double> > leg(count, std::vector<double>(count, 0.0));
-            const geometry_msgs::Quaternion goal_orientation =
-                has_goal ? checkpointRouteOrientation(*goal_it) : geometry_msgs::Quaternion();
             for (std::size_t a = 0; a < count; ++a) {
                 route_orientation[a] = checkpointRouteOrientation(remaining[a]);
             }
-            for (std::size_t a = 0; a < count; ++a) {
-                start_costs[a] = legTime(position, orientation,
-                                         remaining[a].pose.pose.position,
-                                         route_orientation[a],
-                                         wrench_runtime_);
-                if (has_goal) {
-                    end_costs[a] = legTime(remaining[a].pose.pose.position,
-                                           route_orientation[a],
-                                           goal_it->pose.pose.position,
-                                           goal_orientation,
-                                           wrench_runtime_);
-                }
-                for (std::size_t b = 0; b < count; ++b) {
-                    if (a != b) {
-                        leg[a][b] = legTime(remaining[a].pose.pose.position,
-                                            route_orientation[a],
-                                            remaining[b].pose.pose.position,
-                                            route_orientation[b],
-                                            wrench_runtime_);
-                    }
-                }
-            }
-            std::vector<std::vector<double> > fallback_dists;
-            const std::vector<std::vector<double> >* fallback_ptr = nullptr;
-            if (count > kExactRouteLimit) {
-                fallback_dists.assign(count, std::vector<double>(count, 0.0));
-                for (std::size_t a = 0; a < count; ++a) {
-                    for (std::size_t b = 0; b < count; ++b) {
-                        if (a != b) {
-                            fallback_dists[a][b] = pointDistance(
-                                remaining[a].pose.pose.position,
-                                remaining[b].pose.pose.position);
-                        }
-                    }
-                }
-                fallback_ptr = &fallback_dists;
-            }
+            const geometry_msgs::Quaternion goal_orientation =
+                goal_ptr ? checkpointRouteOrientation(*goal_ptr) : geometry_msgs::Quaternion();
             double best_cost = 0.0;
-            std::vector<std::size_t> best_order = solveTspOrder(
-                count, start_costs, leg, end_costs, &best_cost, fallback_ptr);
+            const Stage1PlanResult s1 = planStage1Selection(
+                position, orientation, remaining, route_orientation,
+                goal_ptr, goal_orientation, wrench_runtime_, &best_cost);
+            route_mode = s1.route_mode;
             if (log_route && count <= kExactRouteLimit) {
                 ROS_INFO("Estimated cycle route time: %.1f s", best_cost);
             }
 
+            std::vector<std::size_t> best_order = s1.base_order;
             if (wrench_runtime_ && count >= 4) {
-                const CheckpointTarget* goal_ptr = has_goal ? &(*goal_it) : nullptr;
-                std::vector<geometry_msgs::Point> rem_pos(count);
-                for (std::size_t k = 0; k < count; ++k) {
-                    rem_pos[k] = remaining[k].pose.pose.position;
-                }
-                const geometry_msgs::Point* goal_pos =
-                    has_goal ? &goal_it->pose.pose.position : nullptr;
-                const geometry_msgs::Quaternion* goal_ori_ptr =
-                    has_goal ? &goal_orientation : nullptr;
-                const PhysLegTables phys_tables = computePhysLegTables(
-                    position, orientation, rem_pos, route_orientation, goal_pos, goal_ori_ptr);
-                const std::vector<std::vector<std::size_t> > cands = generateRouteCandidates(
-                    position, orientation, remaining, route_orientation,
-                    goal_ptr, goal_orientation, best_order, kRouteRolloutCandidates, &phys_tables);
-                best_order = cands[0];
-                const auto makeRoutePair = [&](const std::vector<std::size_t>& ord,
-                                               std::vector<CheckpointTarget>* items_out,
-                                               std::vector<geometry_msgs::Quaternion>* oris_out) {
-                    items_out->clear();
-                    oris_out->clear();
-                    items_out->reserve(ord.size() + (has_goal ? 1 : 0));
-                    oris_out->reserve(ord.size() + (has_goal ? 1 : 0));
-                    for (std::size_t k = 0; k < ord.size(); ++k) {
-                        items_out->push_back(remaining[ord[k]]);
-                        oris_out->push_back(route_orientation[ord[k]]);
-                    }
-                    if (has_goal) {
-                        items_out->push_back(*goal_it);
-                        oris_out->push_back(goal_orientation);
-                    }
-                };
-                std::vector<CheckpointTarget> cand_items;
-                std::vector<geometry_msgs::Quaternion> cand_oris;
-                makeRoutePair(cands[0], &cand_items, &cand_oris);
-                const double curr_sim = fastSimulateRoute(
-                    position, orientation, cand_items, cand_oris, sim_mode_);
-                double best_sim = curr_sim;
+                double curr_sim = 0.0;
+                double best_sim = 0.0;
                 bool best_is_base = true;
-                double cutoff = (curr_sim >= 900.0)
-                    ? curr_sim
-                    : (curr_sim - kRouteRolloutSwitchMargin);
-                for (std::size_t c = 1; c < cands.size(); ++c) {
-                    makeRoutePair(cands[c], &cand_items, &cand_oris);
-                    const double cand_sim = fastSimulateRoute(
-                        position, orientation, cand_items, cand_oris, sim_mode_, cutoff);
-                    if (cand_sim < cutoff) {
-                        best_order = cands[c];
-                        best_sim = cand_sim;
-                        best_is_base = false;
-                        cutoff = cand_sim;
-                    }
-                }
-                std::vector<std::size_t> pool_nn(count);
-                for (std::size_t k = 0; k < count; ++k) pool_nn[k] = k;
-                geometry_msgs::Point pos_nn = position;
-                std::vector<std::size_t> nn_order;
-                nn_order.reserve(count);
-                while (!pool_nn.empty()) {
-                    std::size_t best_j = 0;
-                    double best_d = pointDistance(pos_nn, remaining[pool_nn[0]].pose.pose.position);
-                    for (std::size_t j = 1; j < pool_nn.size(); ++j) {
-                        const double d = pointDistance(pos_nn, remaining[pool_nn[j]].pose.pose.position);
-                        if (d < best_d) {
-                            best_d = d;
-                            best_j = j;
-                        }
-                    }
-                    const std::size_t nxt_i = pool_nn[best_j];
-                    nn_order.push_back(nxt_i);
-                    pos_nn = remaining[nxt_i].pose.pose.position;
-                    pool_nn.erase(pool_nn.begin() + static_cast<std::ptrdiff_t>(best_j));
-                }
-                makeRoutePair(nn_order, &cand_items, &cand_oris);
-                const double nn_sim = fastSimulateRoute(
-                    position, orientation, cand_items, cand_oris, sim_mode_, best_sim);
-                if (nn_sim < best_sim - 1e-6) {
-                    best_order = nn_order;
-                    best_sim = nn_sim;
-                    best_is_base = false;
-                }
-                std::set<std::vector<std::size_t> > seen_pol;
-                seen_pol.insert(best_order);
-                for (int pass = 0; pass < kRoutePolishPasses; ++pass) {
-                    std::vector<std::pair<double, std::vector<std::size_t> > > neigh;
-                    for (int k_len = 1; k_len <= 2; ++k_len) {
-                        const std::size_t kl = static_cast<std::size_t>(k_len);
-                        if (count < kl) continue;
-                        for (std::size_t i = 0; i + kl <= count; ++i) {
-                            std::vector<std::size_t> rest;
-                            rest.reserve(count - kl);
-                            for (std::size_t t = 0; t < i; ++t) rest.push_back(best_order[t]);
-                            for (std::size_t t = i + kl; t < count; ++t) rest.push_back(best_order[t]);
-                            for (std::size_t j = 0; j <= rest.size(); ++j) {
-                                std::vector<std::size_t> cand;
-                                cand.reserve(count);
-                                for (std::size_t t = 0; t < j; ++t) cand.push_back(rest[t]);
-                                for (std::size_t t = 0; t < kl; ++t) cand.push_back(best_order[i + t]);
-                                for (std::size_t t = j; t < rest.size(); ++t) cand.push_back(rest[t]);
-                                if (seen_pol.insert(cand).second) {
-                                    neigh.push_back(std::make_pair(
-                                        scoreRouteSequence(cand, position, rem_pos, goal_pos, phys_tables),
-                                        cand));
-                                }
-                            }
-                        }
-                    }
-                    for (std::size_t i = 0; i + 1 < count; ++i) {
-                        for (std::size_t j = i + 2; j <= count; ++j) {
-                            std::vector<std::size_t> cand = best_order;
-                            std::reverse(cand.begin() + static_cast<std::ptrdiff_t>(i),
-                                         cand.begin() + static_cast<std::ptrdiff_t>(j));
-                            if (seen_pol.insert(cand).second) {
-                                neigh.push_back(std::make_pair(
-                                    scoreRouteSequence(cand, position, rem_pos, goal_pos, phys_tables),
-                                    cand));
-                            }
-                        }
-                    }
-                    std::sort(neigh.begin(), neigh.end());
-                    bool improved = false;
-                    const std::size_t k_lim = std::min(kRoutePolishTopK, neigh.size());
-                    for (std::size_t k = 0; k < k_lim; ++k) {
-                        makeRoutePair(neigh[k].second, &cand_items, &cand_oris);
-                        const double cand_sim = fastSimulateRoute(
-                            position, orientation, cand_items, cand_oris, sim_mode_, best_sim);
-                        if (cand_sim < best_sim - 1e-4) {
-                            best_order = neigh[k].second;
-                            best_sim = cand_sim;
-                            best_is_base = false;
-                            improved = true;
-                        }
-                    }
-                    if (!improved) break;
-                }
+                refineRouteRollouts(
+                    position, orientation, remaining, route_orientation,
+                    goal_ptr, goal_orientation, s1, sim_mode_,
+                    &best_order, &curr_sim, &best_sim, &best_is_base,
+                    nullptr, false,
+                    [](const std::vector<std::size_t>&, double, double) {});
                 if (!best_is_base && log_route) {
-                    ROS_INFO("Closed-loop reranker improved route: %.2f s -> %.2f s",
-                             curr_sim, best_sim);
+                    ROS_INFO("Closed-loop reranker [%s] improved route: %.2f s -> %.2f s",
+                             routeModeName(route_mode), curr_sim, best_sim);
                 }
             }
 
@@ -2277,17 +2531,15 @@ private:
                 route.push_back(remaining[best_order[k]]);
             }
         }
-        if (!has_goal && goalpoint_id >= 0) {
-            ROS_WARN("Goal checkpoint %d is missing from the checkpoint list", goalpoint_id);
-        }
-        if (has_goal) route.push_back(*goal_it);
+        if (goal_ptr) route.push_back(*goal_ptr);
         if (log_route) {
             std::ostringstream route_ids;
             for (std::size_t index = 0; index < route.size(); ++index) {
                 if (index) route_ids << ", ";
                 route_ids << route[index].id;
             }
-            ROS_INFO("Cycle route (%lu checkpoints): %s",
+            ROS_INFO("Cycle route [%s] (%lu checkpoints): %s",
+                     routeModeName(route_mode),
                      static_cast<unsigned long>(route.size()), route_ids.str().c_str());
         }
         return route;
@@ -2330,7 +2582,8 @@ private:
         return service.response.success;
     }
 
-    bool getCheckpointTargets(std::vector<CheckpointTarget>& targets) {
+    bool getCheckpointTargets(std::vector<CheckpointTarget>& targets,
+                              bool fast_start = false) {
         const double timeout = std::min(10.0, remainingMissionTime() - kFinishReserve);
         if (timeout <= 0.0 || !checkpoints_.waitForExistence(ros::Duration(timeout))) {
             ROS_ERROR("Timed out waiting for /mission/get_checkpoints");
@@ -2443,7 +2696,8 @@ private:
         }
         goalpoint_id_ = goalpoint_id;
         const std::vector<CheckpointTarget> parsed_targets = targets;
-        targets = planShortRoute(parsed_targets, goalpoint_id);
+        targets = fast_start ? planInitialRoute(parsed_targets, goalpoint_id)
+                             : planShortRoute(parsed_targets, goalpoint_id);
         std::set<int> planned_ids;
         for (std::vector<CheckpointTarget>::const_iterator item = targets.begin();
              item != targets.end(); ++item) {
@@ -2552,12 +2806,14 @@ private:
         const ros::WallTime wall_deadline = ros::WallTime::now() + ros::WallDuration(20.0);
         while (ros::ok() && !stop_requested_ && nowSec() < deadline &&
                ros::WallTime::now() < wall_deadline) {
+            bool is_standby = false;
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
-                if (have_ctl_status_ && ctl_status_ == ib2_msgs::CtlStatusType::STAND_BY) {
-                    ros::WallDuration(0.04).sleep();
-                    return true;
-                }
+                is_standby = (have_ctl_status_ && ctl_status_ == ib2_msgs::CtlStatusType::STAND_BY);
+            }
+            if (is_standby) {
+                ros::WallDuration(0.04).sleep();
+                return true;
             }
             ros::WallDuration(0.02).sleep();
         }
@@ -3191,6 +3447,189 @@ private:
         return true;
     }
 
+    void startAsyncRouteRefiner(const std::vector<CheckpointTarget>& checkpoints,
+                                int goalpoint_id,
+                                AsyncRouteRefiner* refiner) {
+        if (!wrench_runtime_ || checkpoints.size() < 2) return;
+        geometry_msgs::Point start_pos;
+        geometry_msgs::Quaternion start_ori;
+        bool have_navigation = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            start_pos = current_position_;
+            start_ori = current_orientation_;
+            have_navigation = have_navigation_;
+        }
+        if (!have_navigation) return;
+
+        const CheckpointTarget cp0 = checkpoints.front();
+        if (goalpoint_id >= 0 && cp0.id == goalpoint_id) return;
+        const CheckpointTarget* goal_ptr = nullptr;
+        std::vector<CheckpointTarget> remaining;
+        splitCheckpointsForGoal(checkpoints, goalpoint_id, &goal_ptr, &remaining);
+        if (remaining.size() < 4) return;
+        int cp0_idx = -1;
+        for (std::size_t k = 0; k < remaining.size(); ++k) {
+            if (remaining[k].id == cp0.id) {
+                cp0_idx = static_cast<int>(k);
+                break;
+            }
+        }
+        if (cp0_idx < 0) return;
+
+        const bool has_goal = (goal_ptr != nullptr);
+        const CheckpointTarget goal_copy = has_goal ? *goal_ptr : CheckpointTarget();
+        std::vector<geometry_msgs::Quaternion> rem_oris(remaining.size());
+        for (std::size_t k = 0; k < remaining.size(); ++k) {
+            rem_oris[k] = checkpointRouteOrientation(remaining[k]);
+        }
+        const geometry_msgs::Quaternion goal_ori =
+            has_goal ? checkpointRouteOrientation(goal_copy) : geometry_msgs::Quaternion();
+        const std::string sim_mode_copy = sim_mode_;
+        const bool use_wrench = wrench_runtime_;
+        refiner->wall_start = std::chrono::steady_clock::now();
+        refiner->sim_start = nowSec();
+
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            active_refine_cancel_ = &refiner->cancel;
+        }
+
+        refiner->worker = std::thread(
+            [refiner, start_pos, start_ori, cp0_idx, remaining, rem_oris, has_goal,
+             goal_copy, goal_ori, sim_mode_copy, use_wrench]() {
+                const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+                try {
+                    const CheckpointTarget* gptr = has_goal ? &goal_copy : nullptr;
+                    const Stage1PlanResult s1 = planStage1Selection(
+                        start_pos, start_ori, remaining, rem_oris, gptr, goal_ori, use_wrench);
+                    if (refiner->cancel.load()) {
+                        refiner->done.store(true);
+                        return;
+                    }
+                    const auto buildPendingRoute = [&](const std::vector<std::size_t>& seq) {
+                        std::vector<CheckpointTarget> rt;
+                        if (seq.empty()) return rt;
+                        rt.reserve(seq.size() - 1 + (has_goal ? 1 : 0));
+                        for (std::size_t k = 1; k < seq.size(); ++k) {
+                            rt.push_back(remaining[seq[k]]);
+                        }
+                        if (has_goal) rt.push_back(goal_copy);
+                        return rt;
+                    };
+                    std::vector<std::size_t> best_order = s1.base_order;
+                    double curr_sim = 0.0;
+                    double best_sim = 0.0;
+                    double best_cp0_sim = std::numeric_limits<double>::infinity();
+                    bool best_is_base = true;
+                    const std::size_t want_cp0 = static_cast<std::size_t>(cp0_idx);
+                    const auto recordIfCp0 = [&](const std::vector<std::size_t>& seq, double cand_sim) {
+                        if (seq.empty() || seq[0] != want_cp0) return;
+                        std::vector<CheckpointTarget> rt = buildPendingRoute(seq);
+                        std::lock_guard<std::mutex> rlock(refiner->mutex);
+                        if (cand_sim < best_cp0_sim) {
+                            best_cp0_sim = cand_sim;
+                            refiner->best_route.swap(rt);
+                            refiner->has_best = true;
+                        }
+                    };
+                    const bool cancelled = refineRouteRollouts(
+                        start_pos, start_ori, remaining, rem_oris, gptr, goal_ori,
+                        s1, sim_mode_copy, &best_order, &curr_sim, &best_sim, &best_is_base,
+                        &refiner->cancel, true,
+                        [&](const std::vector<std::size_t>& seq, double, double cand_sim) {
+                            recordIfCp0(seq, cand_sim);
+                        });
+                    if (!cancelled) {
+                        if (!best_order.empty() && best_order[0] != want_cp0) {
+                            std::vector<std::size_t> proj;
+                            proj.reserve(best_order.size());
+                            proj.push_back(want_cp0);
+                            for (std::size_t k = 0; k < best_order.size(); ++k) {
+                                if (best_order[k] != want_cp0) proj.push_back(best_order[k]);
+                            }
+                            std::vector<CheckpointTarget> p_items;
+                            std::vector<geometry_msgs::Quaternion> p_oris;
+                            p_items.reserve(proj.size() + (has_goal ? 1 : 0));
+                            p_oris.reserve(proj.size() + (has_goal ? 1 : 0));
+                            for (std::size_t k = 0; k < proj.size(); ++k) {
+                                p_items.push_back(remaining[proj[k]]);
+                                p_oris.push_back(rem_oris[proj[k]]);
+                            }
+                            if (has_goal) {
+                                p_items.push_back(goal_copy);
+                                p_oris.push_back(goal_ori);
+                            }
+                            double cur_cut = std::numeric_limits<double>::infinity();
+                            {
+                                std::lock_guard<std::mutex> rlock(refiner->mutex);
+                                cur_cut = best_cp0_sim;
+                            }
+                            const double proj_sim = fastSimulateRoute(
+                                start_pos, start_ori, p_items, p_oris, sim_mode_copy, cur_cut);
+                            if (proj_sim < cur_cut - 1e-4) recordIfCp0(proj, proj_sim);
+                        }
+                        std::vector<CheckpointTarget> final_rt;
+                        {
+                            std::lock_guard<std::mutex> rlock(refiner->mutex);
+                            final_rt = refiner->best_route;
+                        }
+                        const double sec = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t0).count();
+                        std::ostringstream ids;
+                        for (std::size_t i = 0; i < final_rt.size(); ++i) {
+                            if (i) ids << ", ";
+                            ids << final_rt[i].id;
+                        }
+                        ROS_INFO("Background Stage-2 [%s, %.2f s] route (%.2f s -> %.2f s): %s",
+                                 routeModeName(s1.route_mode), sec, curr_sim, best_cp0_sim,
+                                 ids.str().c_str());
+                    }
+                } catch (const std::exception& exc) {
+                    ROS_WARN("Background Stage-2 refinement skipped: %s", exc.what());
+                }
+                refiner->done.store(true);
+            });
+    }
+
+    static std::vector<CheckpointTarget> consumeAsyncRouteRefiner(
+            AsyncRouteRefiner* refiner,
+            const std::vector<CheckpointTarget>& pending,
+            int goalpoint_id) {
+        if (!refiner) return pending;
+        if (!refiner->done.load() && refiner->worker.joinable()) {
+            const double leg1_wall = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - refiner->wall_start).count();
+            const double leg1_sim = nowSec() - refiner->sim_start;
+            const int wait_ms = (leg1_sim >= 3.0 && leg1_wall < 0.8) ? 6000 : 40;
+            const std::chrono::steady_clock::time_point wait_end =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+            while (!refiner->done.load() && std::chrono::steady_clock::now() < wait_end) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        refiner->stop();
+        std::vector<CheckpointTarget> refined;
+        bool has_best = false;
+        {
+            std::lock_guard<std::mutex> rlock(refiner->mutex);
+            has_best = refiner->has_best;
+            if (has_best) refined = refiner->best_route;
+        }
+        if (!has_best || refined.size() != pending.size()) return pending;
+        std::set<int> expected_ids;
+        std::set<int> refined_ids;
+        bool pending_has_goal = false;
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+            expected_ids.insert(pending[i].id);
+            refined_ids.insert(refined[i].id);
+            if (goalpoint_id >= 0 && pending[i].id == goalpoint_id) pending_has_goal = true;
+        }
+        if (refined_ids != expected_ids) return pending;
+        if (pending_has_goal && refined.back().id != goalpoint_id) return pending;
+        return refined;
+    }
+
     void startCallback(const platform_msgs::UserLogic::ConstPtr& msg) {
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -3201,20 +3640,34 @@ private:
             started_ = true;
         }
         ROS_INFO_STREAM("Starting mission: " << *msg);
+        mission_started_at_sec_ = -1.0;
 
-        // Wait for navigation and connect to servers before the clock starts.
+        // Wait for navigation, action servers, services, and STAND_BY BEFORE the clock starts.
         if (!waitForNavigation()) return;
+        const double pre_timeout = std::min(10.0, remainingMissionTime() - kFinishReserve);
+        if (pre_timeout <= 0.0 ||
+            !command_client_.waitForServer(ros::Duration(pre_timeout)) ||
+            !checkpoint_client_.waitForServer(ros::Duration(pre_timeout)) ||
+            !mission_start_.waitForExistence(ros::Duration(pre_timeout)) ||
+            !checkpoints_.waitForExistence(ros::Duration(pre_timeout))) {
+            ROS_ERROR("Required mission servers/services unavailable before mission start");
+            return;
+        }
+        if (wrench_runtime_ && !ensureWrenchStandby()) {
+            ROS_WARN("Could not pre-arm ctl_only STAND_BY before mission start; switching to /ctl/command mode");
+            wrench_runtime_ = false;
+        }
         mission_started_at_sec_ = nowSec();
 
         if (!notifyMissionStart()) return;
         std::vector<CheckpointTarget> targets;
-        if (!getCheckpointTargets(targets)) return;
+        if (!getCheckpointTargets(targets, true)) return;
         ROS_INFO("Route estimate=%.1f s wrench=%s v_max=%.2f w_max=%.2f "
                  "trans_a=%.3f rot_a=%.3f settle=%.1f s; move scale=%.2f timeout=[%.1f, %.1f] s "
                  "cancel=%.1f s; retries move=%d score=%d slack=%.1f s margin=%.2f; "
                  "event reserve=%.1f s finish reserve=%.1f s; settle thresholds=%.3f m/s %.3f rad/s "
                  "hold=%.2f s wait=%.2f s",
-                 estimateRouteTime(targets), kUseWrenchControl ? "true" : "false",
+                 estimateRouteTime(targets, false), kUseWrenchControl ? "true" : "false",
                  kLinearMaxSpeed, kAngularMaxSpeed,
                  kTransAccelEff, kRotAccelEff, kSettleTime,
                  kMoveTimeoutScale, kMinMoveTimeout, kMoveTimeout, kCancelTimeout,
@@ -3225,6 +3678,10 @@ private:
         std::vector<CheckpointTarget> pending = targets;
         std::set<int> evaluated;
         std::vector<int> failed;
+        AsyncRouteRefiner refiner(&state_mutex_, &active_refine_cancel_);
+        bool refiner_active = false;
+        startAsyncRouteRefiner(targets, goalpoint_id_, &refiner);
+        refiner_active = refiner.worker.joinable();
         const auto appendPendingFailed = [&](const std::vector<CheckpointTarget>& rest) {
             for (std::size_t i = 0; i < rest.size(); ++i) {
                 if (std::find(failed.begin(), failed.end(), rest[i].id) == failed.end()) {
@@ -3280,6 +3737,10 @@ private:
                         ROS_WARN("Time budget tight (%.1f s avail); skipping intermediate [%s] to reach final checkpoint %d",
                                  avail, skipped.str().c_str(), goal_candidate.id);
                         pending.assign(1, goal_candidate);
+                        if (refiner_active) {
+                            refiner.stop();
+                            refiner_active = false;
+                        }
                     }
                 }
             }
@@ -3371,6 +3832,10 @@ private:
                         }
                         pending = planShortRoute(pending, replan_goal_id);
                     }
+                    if (refiner_active) {
+                        refiner.stop();
+                        refiner_active = false;
+                    }
                     continue;
                 }
                 if (!movement_ok && estimate.valid && estimate.level > 0) {
@@ -3430,6 +3895,14 @@ private:
                     }
                 }
             }
+            if (refiner_active) {
+                pending = consumeAsyncRouteRefiner(&refiner, pending, goalpoint_id_);
+                refiner_active = false;
+            }
+        }
+        if (refiner_active) {
+            refiner.stop();
+            refiner_active = false;
         }
 
         if (!failed.empty()) {
@@ -3448,6 +3921,10 @@ private:
                         platform_msgs::StopProcessingUserNode::Response& response) {
         (void)request;
         stop_requested_ = true;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (active_refine_cancel_ != nullptr) active_refine_cancel_->store(true);
+        }
         publishZeroWrench();
         bool action_active = false;
         {

@@ -172,6 +172,8 @@ class UserTemplate:
         self._mission_started_at = None
         self._goalpoint_id = None
         self._passing_goal = False
+        self._refine_cancel = None
+        self._active_refiner = None
         self._sim_mode = os.getenv('SIM_MODE', 'regular').strip().lower()
         self._current_position = None
         self._current_orientation = None
@@ -331,7 +333,7 @@ class UserTemplate:
             'roll_bands': roll_bands,
         }
 
-    def _get_checkpoint_targets(self):
+    def _get_checkpoint_targets(self, fast_start=False):
         timeout = min(10.0, self._remaining_time() - self.FINISH_RESERVE)
         if timeout <= 0.0:
             raise RuntimeError('mission deadline reached before checkpoint lookup')
@@ -359,7 +361,8 @@ class UserTemplate:
         if goalpoint_id is not None:
             goalpoint_id = int(goalpoint_id)
         self._goalpoint_id = goalpoint_id
-        route = self._plan_short_route(targets, goalpoint_id)
+        route = (self._plan_initial_route(targets, goalpoint_id)
+                 if fast_start else self._plan_short_route(targets, goalpoint_id))
         expected_ids = sorted(ids)
         route_ids = [item['checkpoint_id'] for item in route]
         if sorted(route_ids) != expected_ids or len(route_ids) != len(set(route_ids)):
@@ -661,14 +664,14 @@ class UserTemplate:
                 checkpoint['position'], checkpoint['marker_position'], checkpoint['quaternion'])
         return checkpoint['quaternion']
 
-    def _estimate_route_time(self, checkpoints):
+    def _estimate_route_time(self, checkpoints, use_rollout=True):
         with self._state_lock:
             position = self._current_position
             orientation = self._current_orientation
         if position is None:
             return float('inf')
         orientation = orientation or [0.0, 0.0, 0.0, 1.0]
-        if self._wrench_runtime and len(checkpoints) >= 5:
+        if use_rollout and self._wrench_runtime and len(checkpoints) >= 5:
             oris = [self._checkpoint_route_orientation(cp) for cp in checkpoints]
             return self._fast_simulate_route(
                 position, orientation, checkpoints, oris,
@@ -1004,16 +1007,29 @@ class UserTemplate:
                 tot += 1.8 * weight * max(0.0, 0.5 - 0.5 * cos_t)
         return tot
 
+    @staticmethod
+    def _classify_route_mode(sig, count):
+        """Classify checkpoint layout as 1D 'linear' corridor vs scattered 2D/3D 'svd'."""
+        if count <= 2:
+            return 'linear'
+        r_perp = math.sqrt((sig[1] * sig[1] + sig[2] * sig[2]) / max(1, count))
+        ratio_12 = sig[0] / max(1e-6, sig[1])
+        return 'linear' if (r_perp <= 0.30 or ratio_12 >= 6.5) else 'svd'
+
     @classmethod
     def _generate_route_candidates(cls, start_pos, start_ori, remaining, rem_oris,
-                                   goal, goal_ori, base_order, max_cands, phys_tables=None):
-        """Build diverse candidate orderings (global metrics + SVD corridor + Or-opt/2-opt)."""
+                                   goal, goal_ori, base_order, max_cands,
+                                   phys_tables=None, svd_data=None, route_mode=None):
+        """Build candidate orderings using 1D linear axis seeds or 3D SVD seeds."""
         count = len(remaining)
         rem_pos = [item['position'] for item in remaining]
         goal_pos = goal['position'] if goal is not None else None
 
-        sig, (v1, v2, v3) = cls._compute_route_svd_basis(start_pos, rem_pos, goal_pos)
-        ratio_12 = min(6.0, sig[0] / max(0.25, sig[1]))
+        if svd_data is None:
+            svd_data = cls._compute_route_svd_basis(start_pos, rem_pos, goal_pos)
+        sig, (v1, v2, v3) = svd_data
+        if route_mode is None:
+            route_mode = cls._classify_route_mode(sig, count)
         z_pts = []
         for p in rem_pos:
             d = [p[k] - start_pos[k] for k in range(3)]
@@ -1056,65 +1072,75 @@ class UserTemplate:
                 q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3])))))
         ))
 
-        lat_scale = 0.25 * min(2.0, max(0.5, ratio_12 / 3.0))
-        svd_sc = [
-            p_start[i] + lat_scale * math.sqrt(z_pts[i][1] ** 2 + z_pts[i][2] ** 2)
-            for i in range(count)
-        ]
-        svd_lc = [[0.0] * count for _ in range(count)]
-        for i in range(count):
-            for j in range(count):
-                if i != j:
-                    dlat = math.sqrt((z_pts[j][1] - z_pts[i][1]) ** 2 + (z_pts[j][2] - z_pts[i][2]) ** 2)
-                    svd_lc[i][j] = p_leg[i][j] + lat_scale * dlat
-        svd_ec = [
-            p_end[i] + (
-                lat_scale * math.sqrt((z_goal[1] - z_pts[i][1]) ** 2 + (z_goal[2] - z_pts[i][2]) ** 2)
-                if z_goal is not None else 0.0
-            )
-            for i in range(count)
-        ]
-        order_svd_dp = cls._solve_tsp_order(count, svd_sc, svd_lc, svd_ec)
-
-        pool_svd = list(range(count))
-        order_svd_fwd = []
-        p_cur = start_pos
-        z_cur = (0.0, 0.0, 0.0)
-        while pool_svd:
-            best_i = pool_svd[0]
-            best_c = float('inf')
-            for i in pool_svd:
-                d = cls._distance_between(p_cur, rem_pos[i])
-                dz1 = z_pts[i][0] - z_cur[0]
-                dlat = math.sqrt((z_pts[i][1] - z_cur[1]) ** 2 + (z_pts[i][2] - z_cur[2]) ** 2)
-                c = d + (1.6 * (-dz1) if dz1 < -0.20 else 0.0) + 0.35 * dlat
-                if c < best_c:
-                    best_c = c
-                    best_i = i
-            order_svd_fwd.append(best_i)
-            p_cur = rem_pos[best_i]
-            z_cur = z_pts[best_i]
-            pool_svd.remove(best_i)
-
-        order_svd_strict = sorted(
-            range(count),
-            key=lambda i: (math.floor(z_pts[i][0] * 10.0 + 0.5),
-                           z_pts[i][1] ** 2 + z_pts[i][2] ** 2, i),
-        )
-
         rev_base = list(reversed(base_order))
         rev_phys = list(reversed(order_phys))
+        if route_mode == 'linear':
+            order_lin_fwd = sorted(range(count), key=lambda i: (z_pts[i][0], i))
+            order_lin_rev = list(reversed(order_lin_fwd))
+            raw_seeds = (base_order, rev_base, order_phys, rev_phys,
+                         order_lin_fwd, order_lin_rev, order_dist, order_iso)
+            expand_bases = (base_order, rev_base, order_phys, order_lin_fwd)
+        else:
+            ratio_12 = min(6.0, sig[0] / max(0.25, sig[1]))
+            lat_scale = 0.25 * min(2.0, max(0.5, ratio_12 / 3.0))
+            svd_sc = [
+                p_start[i] + lat_scale * math.sqrt(z_pts[i][1] ** 2 + z_pts[i][2] ** 2)
+                for i in range(count)
+            ]
+            svd_lc = [[0.0] * count for _ in range(count)]
+            for i in range(count):
+                for j in range(count):
+                    if i != j:
+                        dlat = math.sqrt((z_pts[j][1] - z_pts[i][1]) ** 2 + (z_pts[j][2] - z_pts[i][2]) ** 2)
+                        svd_lc[i][j] = p_leg[i][j] + lat_scale * dlat
+            svd_ec = [
+                p_end[i] + (
+                    lat_scale * math.sqrt((z_goal[1] - z_pts[i][1]) ** 2 + (z_goal[2] - z_pts[i][2]) ** 2)
+                    if z_goal is not None else 0.0
+                )
+                for i in range(count)
+            ]
+            order_svd_dp = cls._solve_tsp_order(count, svd_sc, svd_lc, svd_ec)
+
+            pool_svd = list(range(count))
+            order_svd_fwd = []
+            p_cur = start_pos
+            z_cur = (0.0, 0.0, 0.0)
+            while pool_svd:
+                best_i = pool_svd[0]
+                best_c = float('inf')
+                for i in pool_svd:
+                    d = cls._distance_between(p_cur, rem_pos[i])
+                    dz1 = z_pts[i][0] - z_cur[0]
+                    dlat = math.sqrt((z_pts[i][1] - z_cur[1]) ** 2 + (z_pts[i][2] - z_cur[2]) ** 2)
+                    c = d + (1.6 * (-dz1) if dz1 < -0.20 else 0.0) + 0.35 * dlat
+                    if c < best_c:
+                        best_c = c
+                        best_i = i
+                order_svd_fwd.append(best_i)
+                p_cur = rem_pos[best_i]
+                z_cur = z_pts[best_i]
+                pool_svd.remove(best_i)
+
+            order_svd_strict = sorted(
+                range(count),
+                key=lambda i: (math.floor(z_pts[i][0] * 10.0 + 0.5),
+                               z_pts[i][1] ** 2 + z_pts[i][2] ** 2, i),
+            )
+            raw_seeds = (base_order, rev_base, order_phys, rev_phys, order_dist, order_iso,
+                         order_svd_dp, order_svd_fwd, order_svd_strict)
+            expand_bases = (base_order, rev_base, order_phys, order_svd_dp, order_svd_fwd)
+
         seeds = []
         seen = set()
-        for cand in (base_order, rev_base, order_phys, rev_phys, order_dist, order_iso,
-                     order_svd_dp, order_svd_fwd, order_svd_strict):
+        for cand in raw_seeds:
             tc = tuple(cand)
             if tc not in seen:
                 seen.add(tc)
                 seeds.append(cand)
 
         neighbors = []
-        for seed in (base_order, rev_base, order_phys, order_svd_dp, order_svd_fwd):
+        for seed in expand_bases:
             m = len(seed)
             for i in range(m - 1):
                 for j in range(i + 1, m):
@@ -1586,11 +1612,199 @@ class UserTemplate:
                 return cutoff + 1.0
         return total_t
 
-    def _plan_short_route(self, checkpoints, goalpoint_id=None, log_route=True):
-        """Plan the shortest closed-loop cycle starting at current pose and ending at Goal."""
+    def _plan_stage1_selection(self, start_position, start_orientation, remaining,
+                               rem_oris, goal, goal_ori):
+        """Run instant Stage-1 TSP ordering plus linear-vs-SVD layout classification."""
+        count = len(remaining)
+        start_costs = [self._pose_leg_time(
+            start_position, start_orientation,
+            remaining[i]['position'], rem_oris[i], use_wrench=self._wrench_runtime)
+            for i in range(count)]
+        leg_costs = [[self._pose_leg_time(
+            remaining[i]['position'], rem_oris[i],
+            remaining[j]['position'], rem_oris[j], use_wrench=self._wrench_runtime)
+            for j in range(count)] for i in range(count)]
+        end_costs = [
+            self._pose_leg_time(
+                remaining[i]['position'], rem_oris[i],
+                goal['position'], goal_ori, use_wrench=self._wrench_runtime)
+            if goal is not None else 0.0
+            for i in range(count)
+        ]
+        fallback_dists = None
+        if count > self.EXACT_ROUTE_LIMIT:
+            fallback_dists = [[self._distance_between(
+                remaining[i]['position'], remaining[j]['position'])
+                for j in range(count)] for i in range(count)]
+        base_order = self._solve_tsp_order(
+            count, start_costs, leg_costs, end_costs, fallback_dists=fallback_dists)
+        rem_pos = [item['position'] for item in remaining]
+        goal_pos = goal['position'] if goal is not None else None
+        svd_data = self._compute_route_svd_basis(start_position, rem_pos, goal_pos)
+        route_mode = self._classify_route_mode(svd_data[0], count)
+        return base_order, svd_data, route_mode
+
+    @classmethod
+    def _refine_route_rollouts(cls, start_pos, start_ori, remaining, rem_oris,
+                               goal, goal_ori, base_order, svd_data, route_mode,
+                               sim_mode='regular', cancel_event=None, yield_sec=0.0,
+                               on_improve=None):
+        """Run closed-loop candidate reranking and Or-opt(1,2)+2-opt polish."""
+        count = len(remaining)
+        rem_pos = [item['position'] for item in remaining]
+        goal_pos = goal['position'] if goal is not None else None
+        phys_tables = cls._compute_phys_leg_tables(
+            start_pos, start_ori, rem_pos, rem_oris, goal_pos, goal_ori)
+        cands = cls._generate_route_candidates(
+            start_pos, start_ori, remaining, rem_oris,
+            goal, goal_ori, base_order, cls.ROUTE_ROLLOUT_CANDIDATES,
+            phys_tables=phys_tables, svd_data=svd_data, route_mode=route_mode)
+
+        def should_stop():
+            if cancel_event is not None:
+                if yield_sec > 0.0:
+                    return cancel_event.wait(yield_sec)
+                return cancel_event.is_set()
+            return False
+
+        best_order = list(cands[0])
+        if should_stop():
+            return best_order, 0.0, 0.0, True, True
+
+        def items_and_oris(seq):
+            items = [remaining[i] for i in seq]
+            oris = [rem_oris[i] for i in seq]
+            if goal is not None:
+                items.append(goal)
+                oris.append(goal_ori)
+            return items, oris
+
+        ci, co = items_and_oris(best_order)
+        curr_sim = cls._fast_simulate_route(start_pos, start_ori, ci, co, sim_mode=sim_mode)
+        best_sim = curr_sim
+        best_is_base = True
+        if on_improve is not None:
+            on_improve(best_order, curr_sim, best_sim)
+
+        cutoff = curr_sim if curr_sim >= 900.0 else curr_sim - cls.ROUTE_ROLLOUT_SWITCH_MARGIN
+        for cand in cands[1:]:
+            if should_stop():
+                return best_order, curr_sim, best_sim, best_is_base, True
+            ci, co = items_and_oris(cand)
+            cand_sim = cls._fast_simulate_route(
+                start_pos, start_ori, ci, co, sim_mode=sim_mode, cutoff=cutoff)
+            if cand_sim < cutoff:
+                best_order = list(cand)
+                best_sim = cand_sim
+                best_is_base = False
+                cutoff = cand_sim
+                if on_improve is not None:
+                    on_improve(best_order, curr_sim, best_sim)
+
+        if should_stop():
+            return best_order, curr_sim, best_sim, best_is_base, True
+        pool_nn = list(range(count))
+        pos_nn = start_pos
+        nn_order = []
+        while pool_nn:
+            nxt_i = min(pool_nn, key=lambda idx: cls._distance_between(pos_nn, rem_pos[idx]))
+            nn_order.append(nxt_i)
+            pos_nn = rem_pos[nxt_i]
+            pool_nn.remove(nxt_i)
+        ci, co = items_and_oris(nn_order)
+        nn_sim = cls._fast_simulate_route(
+            start_pos, start_ori, ci, co, sim_mode=sim_mode, cutoff=best_sim)
+        if nn_sim < best_sim - 1e-6:
+            best_order = nn_order
+            best_sim = nn_sim
+            best_is_base = False
+            if on_improve is not None:
+                on_improve(best_order, curr_sim, best_sim)
+
+        seen_pol = {tuple(best_order)}
+        for _ in range(cls.ROUTE_POLISH_PASSES):
+            neigh = []
+            for k_len in (1, 2):
+                for i in range(count - k_len + 1):
+                    seg = best_order[i:i + k_len]
+                    rest = best_order[:i] + best_order[i + k_len:]
+                    for j in range(len(rest) + 1):
+                        cand = rest[:j] + seg + rest[j:]
+                        tc = tuple(cand)
+                        if tc not in seen_pol:
+                            seen_pol.add(tc)
+                            neigh.append((cls._route_heuristic_score(
+                                cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
+            for i in range(count - 1):
+                for j in range(i + 2, count + 1):
+                    cand = best_order[:i] + list(reversed(best_order[i:j])) + best_order[j:]
+                    tc = tuple(cand)
+                    if tc not in seen_pol:
+                        seen_pol.add(tc)
+                        neigh.append((cls._route_heuristic_score(
+                            cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
+            neigh.sort(key=lambda pair: (pair[0], pair[1]))
+            improved = False
+            for _, cand in neigh[:cls.ROUTE_POLISH_TOP_K]:
+                if should_stop():
+                    return best_order, curr_sim, best_sim, best_is_base, True
+                ci, co = items_and_oris(cand)
+                csim = cls._fast_simulate_route(
+                    start_pos, start_ori, ci, co, sim_mode=sim_mode, cutoff=best_sim)
+                if csim < best_sim - 1e-4:
+                    best_order = list(cand)
+                    best_sim = csim
+                    best_is_base = False
+                    improved = True
+                    if on_improve is not None:
+                        on_improve(best_order, curr_sim, best_sim)
+            if not improved:
+                break
+        return best_order, curr_sim, best_sim, best_is_base, False
+
+    def _plan_initial_route(self, checkpoints, goalpoint_id=None, log_route=True):
+        """Plan an immediate Stage-1 route (<50 ms) using linear-vs-SVD layout classification."""
+        t_start = time.perf_counter()
         with self._state_lock:
             current_position = self._current_position
             current_orientation = self._current_orientation
+        goal = next((item for item in checkpoints
+                     if item['checkpoint_id'] == goalpoint_id), None)
+        remaining = [item for item in checkpoints if item is not goal]
+        if goalpoint_id is not None and goal is None:
+            rospy.logwarn('Goal checkpoint %d is missing from the checkpoint list', goalpoint_id)
+        if not remaining:
+            route = []
+            route_mode = 'linear'
+        elif current_position is None:
+            rospy.logwarn('Navigation pose not ready; visiting checkpoints by ID')
+            route = sorted(remaining, key=lambda item: item['checkpoint_id'])
+            route_mode = 'linear'
+        else:
+            start_orientation = current_orientation or [0.0, 0.0, 0.0, 1.0]
+            rem_oris = [self._checkpoint_route_orientation(item) for item in remaining]
+            goal_ori = self._checkpoint_route_orientation(goal) if goal is not None else None
+            base_order, _, route_mode = self._plan_stage1_selection(
+                current_position, start_orientation, remaining, rem_oris, goal, goal_ori)
+            route = [remaining[index] for index in base_order]
+        if goal is not None:
+            route.append(goal)
+        if log_route:
+            rospy.loginfo('Stage-1 route [mode=%s, %.1f ms] (%d checkpoints): %s',
+                          route_mode, (time.perf_counter() - t_start) * 1000.0,
+                          len(route), [item['checkpoint_id'] for item in route])
+        return route
+
+    def _plan_short_route(self, checkpoints, goalpoint_id=None, log_route=True,
+                          start_position=None, start_orientation=None):
+        """Plan the shortest closed-loop cycle starting at current/given pose and ending at Goal."""
+        if start_position is None:
+            with self._state_lock:
+                current_position = self._current_position
+                current_orientation = self._current_orientation
+        else:
+            current_position = start_position
+            current_orientation = start_orientation
 
         goal = next((item for item in checkpoints
                      if item['checkpoint_id'] == goalpoint_id), None)
@@ -1600,124 +1814,26 @@ class UserTemplate:
 
         if not remaining:
             route = []
+            route_mode = 'linear'
         elif current_position is None:
             rospy.logwarn('Navigation pose not ready; visiting checkpoints by ID')
             route = sorted(remaining, key=lambda item: item['checkpoint_id'])
+            route_mode = 'linear'
         else:
             count = len(remaining)
             start_orientation = current_orientation or [0.0, 0.0, 0.0, 1.0]
             rem_oris = [self._checkpoint_route_orientation(item) for item in remaining]
             goal_ori = self._checkpoint_route_orientation(goal) if goal is not None else None
-            start_costs = [self._pose_leg_time(
-                current_position, start_orientation,
-                remaining[i]['position'], rem_oris[i], use_wrench=self._wrench_runtime)
-                for i in range(count)]
-            leg_costs = [[self._pose_leg_time(
-                remaining[i]['position'], rem_oris[i],
-                remaining[j]['position'], rem_oris[j], use_wrench=self._wrench_runtime)
-                for j in range(count)] for i in range(count)]
-            end_costs = [
-                self._pose_leg_time(
-                    remaining[i]['position'], rem_oris[i],
-                    goal['position'], goal_ori, use_wrench=self._wrench_runtime)
-                if goal is not None else 0.0
-                for i in range(count)
-            ]
-            fallback_dists = None
-            if count > self.EXACT_ROUTE_LIMIT:
-                fallback_dists = [[self._distance_between(
-                    remaining[i]['position'], remaining[j]['position'])
-                    for j in range(count)] for i in range(count)]
-            best_order = self._solve_tsp_order(
-                count, start_costs, leg_costs, end_costs, fallback_dists=fallback_dists)
+            best_order, svd_data, route_mode = self._plan_stage1_selection(
+                current_position, start_orientation, remaining, rem_oris, goal, goal_ori)
 
             if self._wrench_runtime and count >= 4:
-                rem_pos = [item['position'] for item in remaining]
-                goal_pos = goal['position'] if goal is not None else None
-                phys_tables = self._compute_phys_leg_tables(
-                    current_position, start_orientation, rem_pos, rem_oris, goal_pos, goal_ori)
-                cands = self._generate_route_candidates(
+                best_order, curr_sim, best_sim, best_is_base, _ = self._refine_route_rollouts(
                     current_position, start_orientation, remaining, rem_oris,
-                    goal, goal_ori, best_order, self.ROUTE_ROLLOUT_CANDIDATES,
-                    phys_tables=phys_tables)
-                best_order = list(cands[0])
-                curr_sim = self._fast_simulate_route(
-                    current_position, start_orientation,
-                    [remaining[i] for i in cands[0]] + ([goal] if goal is not None else []),
-                    [rem_oris[i] for i in cands[0]] + ([goal_ori] if goal is not None else []),
-                    sim_mode=self._sim_mode)
-                best_sim = curr_sim
-                best_is_base = True
-                cutoff = (curr_sim if curr_sim >= 900.0
-                          else curr_sim - self.ROUTE_ROLLOUT_SWITCH_MARGIN)
-                for cand in cands[1:]:
-                    cand_items = [remaining[i] for i in cand] + ([goal] if goal is not None else [])
-                    cand_oris = [rem_oris[i] for i in cand] + ([goal_ori] if goal is not None else [])
-                    cand_sim = self._fast_simulate_route(
-                        current_position, start_orientation, cand_items, cand_oris,
-                        sim_mode=self._sim_mode, cutoff=cutoff)
-                    if cand_sim < cutoff:
-                        best_order = cand
-                        best_sim = cand_sim
-                        best_is_base = False
-                        cutoff = cand_sim
-                pool_nn = list(range(count))
-                pos_nn = current_position
-                nn_order = []
-                while pool_nn:
-                    nxt_i = min(pool_nn, key=lambda idx: self._distance_between(pos_nn, remaining[idx]['position']))
-                    nn_order.append(nxt_i)
-                    pos_nn = remaining[nxt_i]['position']
-                    pool_nn.remove(nxt_i)
-                nn_items = [remaining[i] for i in nn_order] + ([goal] if goal is not None else [])
-                nn_oris = [rem_oris[i] for i in nn_order] + ([goal_ori] if goal_ori is not None else [])
-                nn_sim = self._fast_simulate_route(
-                    current_position, start_orientation, nn_items, nn_oris,
-                    sim_mode=self._sim_mode, cutoff=best_sim)
-                if nn_sim < best_sim - 1e-6:
-                    best_order = nn_order
-                    best_sim = nn_sim
-                    best_is_base = False
-                seen_pol = {tuple(best_order)}
-                for _ in range(self.ROUTE_POLISH_PASSES):
-                    neigh = []
-                    for k_len in (1, 2):
-                        for i in range(count - k_len + 1):
-                            seg = best_order[i:i + k_len]
-                            rest = best_order[:i] + best_order[i + k_len:]
-                            for j in range(len(rest) + 1):
-                                cand = rest[:j] + seg + rest[j:]
-                                tc = tuple(cand)
-                                if tc not in seen_pol:
-                                    seen_pol.add(tc)
-                                    neigh.append((self._route_heuristic_score(
-                                        cand, current_position, rem_pos, goal_pos, phys_tables), cand))
-                    for i in range(count - 1):
-                        for j in range(i + 2, count + 1):
-                            cand = best_order[:i] + list(reversed(best_order[i:j])) + best_order[j:]
-                            tc = tuple(cand)
-                            if tc not in seen_pol:
-                                seen_pol.add(tc)
-                                neigh.append((self._route_heuristic_score(
-                                    cand, current_position, rem_pos, goal_pos, phys_tables), cand))
-                    neigh.sort(key=lambda pair: (pair[0], pair[1]))
-                    improved = False
-                    for _, cand in neigh[:self.ROUTE_POLISH_TOP_K]:
-                        ci = [remaining[i] for i in cand] + ([goal] if goal is not None else [])
-                        co = [rem_oris[i] for i in cand] + ([goal_ori] if goal is not None else [])
-                        csim = self._fast_simulate_route(
-                            current_position, start_orientation, ci, co,
-                            sim_mode=self._sim_mode, cutoff=best_sim)
-                        if csim < best_sim - 1e-4:
-                            best_order = list(cand)
-                            best_sim = csim
-                            best_is_base = False
-                            improved = True
-                    if not improved:
-                        break
+                    goal, goal_ori, best_order, svd_data, route_mode, sim_mode=self._sim_mode)
                 if not best_is_base and log_route:
-                    rospy.loginfo('Closed-loop reranker improved route: %.2f s -> %.2f s',
-                                  curr_sim, best_sim)
+                    rospy.loginfo('Closed-loop reranker [%s] improved route: %.2f s -> %.2f s',
+                                  route_mode, curr_sim, best_sim)
 
             route = [remaining[index] for index in best_order]
 
@@ -1725,7 +1841,7 @@ class UserTemplate:
             route.append(goal)
 
         if log_route:
-            rospy.loginfo('Cycle route (%d checkpoints): %s', len(route),
+            rospy.loginfo('Cycle route [%s] (%d checkpoints): %s', route_mode, len(route),
                           [item['checkpoint_id'] for item in route])
         return route
 
@@ -1852,9 +1968,10 @@ class UserTemplate:
         wall_deadline = time.monotonic() + 20.0
         while not rospy.is_shutdown() and self._now_sec() < deadline and time.monotonic() < wall_deadline:
             with self._state_lock:
-                if self._ctl_status == CtlStatusType.STAND_BY:
-                    time.sleep(0.04)
-                    return True
+                is_standby = (self._ctl_status == CtlStatusType.STAND_BY)
+            if is_standby:
+                time.sleep(0.04)
+                return True
             time.sleep(0.02)
         with self._state_lock:
             return self._ctl_status in (None, CtlStatusType.STAND_BY)
@@ -2402,7 +2519,133 @@ class UserTemplate:
                       checkpoint_id, result.success, result.message)
         return True
 
+    def _start_async_route_refiner(self, checkpoints, goalpoint_id):
+        """Refine full route from start pose with cp0 fixed while flying Leg 1."""
+        if not self._wrench_runtime or len(checkpoints) < 2:
+            return None
+        with self._state_lock:
+            start_pos = list(self._current_position) if self._current_position is not None else None
+            start_ori = list(self._current_orientation or [0.0, 0.0, 0.0, 1.0])
+        if start_pos is None:
+            return None
+
+        cp0 = checkpoints[0]
+        goal = next((item for item in checkpoints
+                     if item['checkpoint_id'] == goalpoint_id), None)
+        remaining = [item for item in checkpoints if item is not goal]
+        if len(remaining) < 4 or cp0['checkpoint_id'] == goalpoint_id:
+            return None
+        cp0_idx = next((idx for idx, item in enumerate(remaining)
+                        if item['checkpoint_id'] == cp0['checkpoint_id']), None)
+        if cp0_idx is None:
+            return None
+
+        rem_oris = [self._checkpoint_route_orientation(item) for item in remaining]
+        goal_ori = self._checkpoint_route_orientation(goal) if goal is not None else None
+        cancel_ev = threading.Event()
+        lock = threading.Lock()
+        state = {
+            'best_route': None,
+            'mode': 'linear',
+            'curr_sim': 0.0,
+            'best_sim': float('inf'),
+            'wall_start': time.perf_counter(),
+            'sim_start': self._now_sec(),
+        }
+        with self._state_lock:
+            self._refine_cancel = cancel_ev
+
+        def build_pending_route(seq):
+            rt = [remaining[idx] for idx in seq[1:]]
+            if goal is not None:
+                rt.append(goal)
+            return rt
+
+        def worker():
+            t0 = time.perf_counter()
+            try:
+                base_order, svd_data, route_mode = self._plan_stage1_selection(
+                    start_pos, start_ori, remaining, rem_oris, goal, goal_ori)
+                if cancel_ev.is_set():
+                    return
+
+                def on_improve(seq, curr_sim, cand_sim):
+                    if not seq or seq[0] != cp0_idx:
+                        return
+                    with lock:
+                        if cand_sim >= state['best_sim']:
+                            return
+                        state['best_route'] = build_pending_route(seq)
+                        state['mode'] = route_mode
+                        state['curr_sim'] = curr_sim
+                        state['best_sim'] = cand_sim
+
+                best_order, curr_sim, best_sim, _, cancelled = self._refine_route_rollouts(
+                    start_pos, start_ori, remaining, rem_oris, goal, goal_ori,
+                    base_order, svd_data, route_mode, sim_mode=self._sim_mode,
+                    cancel_event=cancel_ev, yield_sec=0.0005, on_improve=on_improve)
+                if not cancelled:
+                    if best_order and best_order[0] != cp0_idx:
+                        proj = [cp0_idx] + [idx for idx in best_order if idx != cp0_idx]
+                        ci = [remaining[idx] for idx in proj] + ([goal] if goal is not None else [])
+                        co = [rem_oris[idx] for idx in proj] + ([goal_ori] if goal is not None else [])
+                        with lock:
+                            cur_best_cp0 = state['best_sim']
+                        proj_sim = self._fast_simulate_route(
+                            start_pos, start_ori, ci, co,
+                            sim_mode=self._sim_mode, cutoff=cur_best_cp0)
+                        if proj_sim < cur_best_cp0 - 1e-4:
+                            on_improve(proj, curr_sim, proj_sim)
+                    with lock:
+                        log_best = state['best_sim']
+                        log_rt = list(state['best_route']) if state['best_route'] else []
+                    rospy.loginfo('Background Stage-2 [%s, %.2f s] route (%.2f s -> %.2f s): %s',
+                                  route_mode, time.perf_counter() - t0, curr_sim, log_best,
+                                  [item['checkpoint_id'] for item in log_rt])
+            except Exception as exc:
+                rospy.logwarn('Background Stage-2 refinement skipped: %s', exc)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        return {'thread': thread, 'cancel': cancel_ev, 'lock': lock, 'state': state}
+
+    def _stop_async_route_refiner(self, refiner, join_timeout=0.5):
+        if refiner is None:
+            return None
+        refiner['cancel'].set()
+        if refiner['thread'].is_alive():
+            refiner['thread'].join(timeout=join_timeout)
+        with self._state_lock:
+            if self._refine_cancel is refiner['cancel']:
+                self._refine_cancel = None
+        return None
+
+    def _consume_async_route_refiner(self, refiner, pending, goalpoint_id):
+        """Join or stop Stage-2 refiner after Leg 1 and adopt refined pending route if valid."""
+        if refiner is None:
+            return pending
+        if refiner['thread'].is_alive():
+            leg1_wall = time.perf_counter() - refiner['state']['wall_start']
+            leg1_sim = self._now_sec() - refiner['state']['sim_start']
+            # In fast-forward simulation (>>1x real-time), let the planner finish so routes stay exact.
+            wait_sec = 6.0 if (leg1_sim >= 3.0 and leg1_wall < 0.8) else 0.04
+            refiner['thread'].join(timeout=wait_sec)
+        self._stop_async_route_refiner(refiner, join_timeout=0.25)
+        with refiner['lock']:
+            refined = refiner['state']['best_route']
+        if not refined:
+            return pending
+        if sorted(item['checkpoint_id'] for item in refined) != sorted(
+                item['checkpoint_id'] for item in pending):
+            return pending
+        if (goalpoint_id is not None and
+                any(item['checkpoint_id'] == goalpoint_id for item in pending) and
+                refined[-1]['checkpoint_id'] != goalpoint_id):
+            return pending
+        return list(refined)
+
     def _run_mission(self):
+        self._mission_started_at = None
         if not self._wait_for_navigation():
             raise RuntimeError('navigation is not ready')
         if not self._wait_for_server('/ctl/command', self._command_client.wait_for_server,
@@ -2412,18 +2655,27 @@ class UserTemplate:
                                      self._checkpoint_client.wait_for_server,
                                      reserve=self.FINISH_RESERVE):
             raise RuntimeError('checkpoint evaluator is unavailable')
+        pre_timeout = min(10.0, self._remaining_time() - self.FINISH_RESERVE)
+        if pre_timeout <= 0.0:
+            raise RuntimeError('mission deadline reached before mission start')
+        rospy.wait_for_service('/event/mission_start', timeout=pre_timeout)
+        rospy.wait_for_service('/mission/get_checkpoints', timeout=pre_timeout)
+        if self._wrench_runtime and not self._ensure_wrench_standby():
+            rospy.logwarn('Could not pre-arm ctl_only STAND_BY before mission start; using /ctl/command fallback')
+            self._wrench_runtime = False
 
         # Start the five-minute budget with the simulator's mission-start event.
         self._mission_started_at = self._now_sec()
         if not self._notify_mission_start():
             raise RuntimeError('mission start was rejected')
 
-        checkpoints = self._get_checkpoint_targets()
+        checkpoints = self._get_checkpoint_targets(fast_start=True)
         rospy.loginfo('Route estimate=%.1f s wrench=%s v_max=%.2f w_max=%.2f '
                       'trans_a=%.3f rot_a=%.3f settle=%.1f s; move scale=%.2f timeout=[%.1f, %.1f] s '
                       'cancel=%.1f s; retries move=%d score=%d slack=%.1f s margin=%.2f; '
                       'event reserve=%.1f s finish reserve=%.1f s',
-                      self._estimate_route_time(checkpoints), self.USE_WRENCH_CONTROL,
+                      self._estimate_route_time(checkpoints, use_rollout=False),
+                      self.USE_WRENCH_CONTROL,
                       self.LINEAR_MAX_SPEED, self.ANGULAR_MAX_SPEED,
                       self.TRANS_ACCEL_EFF, self.ROT_ACCEL_EFF, self.ROUTE_SETTLE_TIME,
                       self.MOVE_TIMEOUT_SCALE, self.MIN_MOVE_TIMEOUT, self.MOVE_TIMEOUT,
@@ -2436,7 +2688,24 @@ class UserTemplate:
         attempted = []
         evaluated = set()
         failed = []
+        self._active_refiner = self._start_async_route_refiner(checkpoints, self._goalpoint_id)
+        try:
+            if not self._execute_mission_legs(pending, attempted, evaluated, failed):
+                return False
+        finally:
+            self._active_refiner = self._stop_async_route_refiner(self._active_refiner)
 
+        rospy.loginfo('Checkpoint attempts complete: attempted=%d evaluated=%d failed=%s',
+                      len(attempted), len(evaluated), failed)
+
+        if rospy.is_shutdown():
+            return False
+        with self._state_lock:
+            if self._stop_requested:
+                return False
+        return self._notify_mission_finished()
+
+    def _execute_mission_legs(self, pending, attempted, evaluated, failed):
         while pending and not rospy.is_shutdown():
             with self._state_lock:
                 if self._stop_requested:
@@ -2478,6 +2747,7 @@ class UserTemplate:
                                       if item['checkpoint_id'] not in failed)
                         pending = [goal_candidate]
                         checkpoint = pending[0]
+                        self._active_refiner = self._stop_async_route_refiner(self._active_refiner)
                         remaining_after = []
                         checkpoint_id = checkpoint['checkpoint_id']
 
@@ -2565,6 +2835,7 @@ class UserTemplate:
                             else None
                         )
                         pending = self._plan_short_route(pending, goalpoint_id=goal_id)
+                    self._active_refiner = self._stop_async_route_refiner(self._active_refiner)
                     continue
                 if not movement_ok and estimate is not None and estimate['level'] > 0:
                     rospy.logwarn('Checkpoint %d move ended incomplete, but pose is already in scoring band level=%d/%d',
@@ -2634,15 +2905,11 @@ class UserTemplate:
                                       if item['checkpoint_id'] not in failed)
                         break
 
-        rospy.loginfo('Checkpoint attempts complete: attempted=%d evaluated=%d failed=%s',
-                      len(attempted), len(evaluated), failed)
-
-        if rospy.is_shutdown():
-            return False
-        with self._state_lock:
-            if self._stop_requested:
-                return False
-        return self._notify_mission_finished()
+            if self._active_refiner is not None:
+                pending = self._consume_async_route_refiner(
+                    self._active_refiner, pending, self._goalpoint_id)
+                self._active_refiner = None
+        return True
 
     def _callback_start(self, msg):
         with self._state_lock:
@@ -2663,6 +2930,9 @@ class UserTemplate:
             with self._state_lock:
                 action_active = self._action_active
                 self._stop_requested = True
+                refine_cancel = self._refine_cancel
+            if refine_cancel is not None:
+                refine_cancel.set()
             self._publish_zero_wrench()
             if action_active:
                 self._command_client.cancel_goal()
