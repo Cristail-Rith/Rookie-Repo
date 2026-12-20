@@ -58,37 +58,45 @@ const double kWrenchFanCloseTorqueLimit = 0.045;
 const double kWrenchFanRotBoostTorqueLimit = 0.050;
 const double kWrenchFanBrakeTorqueLimit = 0.011;
 const double kWrenchControlDt = 0.02;
-const double kLinearMaxSpeed = 0.85;
-const double kLinearVelocityGain = 7.50;
-const double kLinearAccelGain = 9.50;
-const double kLinearBrakeAccelGain = 12.00;
-const double kWrenchBrakeSafety = 0.950;
+const double kLinearMaxSpeed = 1.05;
+const double kWrenchLinearNearMaxSpeed = 0.85;
+const double kLinearVelocityGain = 9.60;
+const double kLinearAccelGain = 12.20;
+const double kLinearBrakeAccelGain = 13.80;
+const double kWrenchFarBoostNearDist = 0.78;
+const double kWrenchFarBoostFarDist = 1.65;
+const double kWrenchFarAccelGainBoost = 7.50;
+const double kWrenchFarBrakeSafetyBoost = 0.0;
+const double kWrenchFarDelayRelax = 0.0;
+const double kWrenchFarLpfBoost = 0.26;
+const double kWrenchFarSlewBoost = 1.50;
+const double kWrenchBrakeSafety = 0.928;
 const double kWrenchRotBrakeSafety = 0.880;
-const double kWrenchNavDelayComp = 0.154;
+const double kWrenchNavDelayComp = 0.172;
 const double kWrenchRotNavDelayComp = 0.188;
 const double kAngularMaxSpeed = 1.40;
 const double kAngularRateGain = 3.30;
 const double kAngularTorqueGain = 5.80;
-const double kWrenchRotLagComp = 0.105;
-const double kWrenchRotAlphaFactor = 0.89;
+const double kWrenchRotLagComp = 0.122;
+const double kWrenchRotAlphaFactor = 0.78;
 const double kWrenchPosTol = 0.068;
 const double kWrenchAttTolDeg = 6.8;
-const double kWrenchVelTol = 0.070;
+const double kWrenchVelTol = 0.072;
 const double kWrenchOmegaTol = 0.090;
-const double kWrenchFastVelTol = 0.050;
-const double kWrenchHoldTime = 0.075;
-const double kWrenchFastHoldTime = 0.05;
+const double kWrenchFastVelTol = 0.056;
+const double kWrenchHoldTime = 0.055;
+const double kWrenchFastHoldTime = 0.038;
 const double kWrenchRotFarDist = 0.85;
 const double kWrenchRotNearDist = 0.35;
 const double kWrenchRotFarScale = 0.06;
 const double kWrenchVelEmaAlpha = 0.34;
-const double kWrenchForceLpfAccel = 0.54;
+const double kWrenchForceLpfAccel = 0.65;
 const double kWrenchForceLpfBrake = 0.76;
-const double kWrenchForceSlewAccel = 1.40;
+const double kWrenchForceSlewAccel = 2.00;
 const double kWrenchForceSlewBrake = 2.65;
 const double kWrenchTorqueSlew = 0.030;
 const double kWrenchCloseTorqueSlew = 0.060;
-const double kWrenchStartRampTime = 0.03;
+const double kWrenchStartRampTime = 0.02;
 const double kWrenchTermGainDist = 0.045;
 const double kWrenchTermAccelGain = 2.60;
 const double kWrenchAvailUpAlpha = 0.18;
@@ -102,7 +110,7 @@ const double kWrenchSoftAngTolDeg = 7.1;
 const double kWrenchSoftCritTolDeg = 6.9;
 const double kWrenchSoftVelTol = 0.070;
 const double kWrenchSoftOmegaTol = 0.092;
-const double kWrenchSoftHoldTime = 0.10;
+const double kWrenchSoftHoldTime = 0.08;
 
 // 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
 const double kFanWp[8][6] = {
@@ -158,10 +166,12 @@ const double kStableAngularSpeed = 0.088;
 const double kStableHoldTime = 0.10;
 const double kStableWaitTimeout = 0.40;
 const std::size_t kExactRouteLimit = 14;  // Held-Karp cycle is used up to this many checkpoints
-const std::size_t kRouteRolloutCandidates = 10;
-const double kRouteRolloutDt = 0.035;
+const std::size_t kRouteRolloutCandidates = 12;
+const double kRouteRolloutDt = 0.045;
 const int kRouteRolloutAvailStride = 2;
-const double kRouteRolloutSwitchMargin = 0.35;
+const double kRouteRolloutSwitchMargin = 0.10;
+const int kRoutePolishPasses = 2;
+const std::size_t kRoutePolishTopK = 10;
 
 struct CheckpointTarget {
     int id;
@@ -743,6 +753,200 @@ std::vector<std::size_t> buildOrderWithFn(
     return solveTspOrder(count, sc, lc, ec);
 }
 
+void svd3x3SymJacobi(const double mat[3][3], double sig_out[3], double axes_out[3][3]) {
+    double a[3][3];
+    double v[3][3];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            a[r][c] = mat[r][c];
+            v[r][c] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+    for (int iter = 0; iter < 32; ++iter) {
+        int p = 0, q = 1;
+        double mx = std::fabs(a[0][1]);
+        const int pairs[2][2] = {{0, 2}, {1, 2}};
+        for (int idx = 0; idx < 2; ++idx) {
+            const int r = pairs[idx][0];
+            const int c = pairs[idx][1];
+            const double val = std::fabs(a[r][c]);
+            if (val > mx) {
+                p = r;
+                q = c;
+                mx = val;
+            }
+        }
+        if (mx < 1e-12) break;
+        const double diff = a[q][q] - a[p][p];
+        double t = 1.0;
+        if (std::fabs(diff) >= 1e-15) {
+            const double tau = diff / (2.0 * a[p][q]);
+            t = (1.0 / (std::fabs(tau) + std::sqrt(1.0 + tau * tau))) * (tau >= 0.0 ? 1.0 : -1.0);
+        }
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+        const double tau_r = s / (1.0 + c);
+        const double apq = a[p][q];
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        a[p][p] -= t * apq;
+        a[q][q] += t * apq;
+        for (int r = 0; r < 3; ++r) {
+            if (r != p && r != q) {
+                const double arp = a[r][p];
+                const double arq = a[r][q];
+                const double nrp = arp - s * (arq + tau_r * arp);
+                const double nrq = arq + s * (arp - tau_r * arq);
+                a[r][p] = nrp; a[p][r] = nrp;
+                a[r][q] = nrq; a[q][r] = nrq;
+            }
+        }
+        for (int r = 0; r < 3; ++r) {
+            const double vrp = v[r][p];
+            const double vrq = v[r][q];
+            v[r][p] = vrp - s * (vrq + tau_r * vrp);
+            v[r][q] = vrq + s * (vrp - tau_r * vrq);
+        }
+    }
+    int order[3] = {0, 1, 2};
+    for (int i = 0; i < 2; ++i) {
+        for (int j = i + 1; j < 3; ++j) {
+            if (a[order[j]][order[j]] > a[order[i]][order[i]]) {
+                std::swap(order[i], order[j]);
+            }
+        }
+    }
+    for (int k = 0; k < 3; ++k) {
+        const int col = order[k];
+        sig_out[k] = std::sqrt(std::max(0.0, a[col][col]));
+        for (int r = 0; r < 3; ++r) axes_out[k][r] = v[r][col];
+    }
+}
+
+void computeRouteSvdBasis(const geometry_msgs::Point& start_pos,
+                          const std::vector<geometry_msgs::Point>& pts,
+                          const geometry_msgs::Point* goal_pos,
+                          double sig_out[3],
+                          double basis_out[3][3]) {
+    const std::size_t n = pts.size();
+    if (n == 0) {
+        for (int k = 0; k < 3; ++k) {
+            sig_out[k] = 0.0;
+            for (int r = 0; r < 3; ++r) basis_out[k][r] = (k == r) ? 1.0 : 0.0;
+        }
+        return;
+    }
+    double mean_p[3] = {0.0, 0.0, 0.0};
+    for (std::size_t i = 0; i < n; ++i) {
+        mean_p[0] += pts[i].x;
+        mean_p[1] += pts[i].y;
+        mean_p[2] += pts[i].z;
+    }
+    mean_p[0] /= static_cast<double>(n);
+    mean_p[1] /= static_cast<double>(n);
+    mean_p[2] /= static_cast<double>(n);
+
+    double cov[3][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+    for (std::size_t i = 0; i < n; ++i) {
+        const double d[3] = {pts[i].x - mean_p[0], pts[i].y - mean_p[1], pts[i].z - mean_p[2]};
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) cov[r][c] += d[r] * d[c];
+        }
+    }
+    double axes[3][3];
+    svd3x3SymJacobi(cov, sig_out, axes);
+    double ref[3] = {
+        goal_pos ? (goal_pos->x - start_pos.x) : (mean_p[0] - start_pos.x),
+        goal_pos ? (goal_pos->y - start_pos.y) : (mean_p[1] - start_pos.y),
+        goal_pos ? (goal_pos->z - start_pos.z) : (mean_p[2] - start_pos.z),
+    };
+    const double dot_ref1 = ref[0] * axes[0][0] + ref[1] * axes[0][1] + ref[2] * axes[0][2];
+    if (dot_ref1 < -1e-12) {
+        for (int r = 0; r < 3; ++r) axes[0][r] = -axes[0][r];
+    } else if (std::fabs(dot_ref1) <= 1e-12) {
+        int dom1 = 0;
+        for (int r = 1; r < 3; ++r) if (std::fabs(axes[0][r]) > std::fabs(axes[0][dom1])) dom1 = r;
+        if (axes[0][dom1] < 0.0) for (int r = 0; r < 3; ++r) axes[0][r] = -axes[0][r];
+    }
+    int dom2 = 0;
+    for (int r = 1; r < 3; ++r) if (std::fabs(axes[1][r]) > std::fabs(axes[1][dom2])) dom2 = r;
+    if (axes[1][dom2] < 0.0) for (int r = 0; r < 3; ++r) axes[1][r] = -axes[1][r];
+
+    for (int r = 0; r < 3; ++r) {
+        basis_out[0][r] = axes[0][r];
+        basis_out[1][r] = axes[1][r];
+    }
+    basis_out[2][0] = basis_out[0][1] * basis_out[1][2] - basis_out[0][2] * basis_out[1][1];
+    basis_out[2][1] = basis_out[0][2] * basis_out[1][0] - basis_out[0][0] * basis_out[1][2];
+    basis_out[2][2] = basis_out[0][0] * basis_out[1][1] - basis_out[0][1] * basis_out[1][0];
+}
+
+struct PhysLegTables {
+    std::vector<double> start;
+    std::vector<std::vector<double> > leg;
+    std::vector<double> end;
+};
+
+PhysLegTables computePhysLegTables(
+        const geometry_msgs::Point& start_pos,
+        const geometry_msgs::Quaternion& start_ori,
+        const std::vector<geometry_msgs::Point>& rem_pos,
+        const std::vector<geometry_msgs::Quaternion>& rem_oris,
+        const geometry_msgs::Point* goal_pos,
+        const geometry_msgs::Quaternion* goal_ori_ptr) {
+    const std::size_t count = rem_pos.size();
+    PhysLegTables tables;
+    tables.start.resize(count);
+    tables.end.assign(count, 0.0);
+    tables.leg.assign(count, std::vector<double>(count, 0.0));
+    for (std::size_t i = 0; i < count; ++i) {
+        tables.start[i] = physLegTime(start_pos, start_ori, rem_pos[i], rem_oris[i]);
+        if (goal_pos && goal_ori_ptr) {
+            tables.end[i] = physLegTime(rem_pos[i], rem_oris[i], *goal_pos, *goal_ori_ptr);
+        }
+        for (std::size_t j = 0; j < count; ++j) {
+            if (i != j) {
+                tables.leg[i][j] = physLegTime(rem_pos[i], rem_oris[i], rem_pos[j], rem_oris[j]);
+            }
+        }
+    }
+    return tables;
+}
+
+double scoreRouteSequence(
+        const std::vector<std::size_t>& seq,
+        const geometry_msgs::Point& start_pos,
+        const std::vector<geometry_msgs::Point>& rem_pos,
+        const geometry_msgs::Point* goal_pos,
+        const PhysLegTables& tables) {
+    double tot = tables.start[seq.front()] + tables.end[seq.back()];
+    for (std::size_t k = 0; k + 1 < seq.size(); ++k) {
+        tot += tables.leg[seq[k]][seq[k + 1]];
+    }
+    std::vector<geometry_msgs::Point> pts;
+    pts.reserve(seq.size() + 2);
+    pts.push_back(start_pos);
+    for (std::size_t k = 0; k < seq.size(); ++k) pts.push_back(rem_pos[seq[k]]);
+    if (goal_pos) pts.push_back(*goal_pos);
+    for (std::size_t k = 1; k + 1 < pts.size(); ++k) {
+        const double dx1 = pts[k].x - pts[k - 1].x;
+        const double dy1 = pts[k].y - pts[k - 1].y;
+        const double dz1 = pts[k].z - pts[k - 1].z;
+        const double d1 = std::sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1);
+        const double dx2 = pts[k + 1].x - pts[k].x;
+        const double dy2 = pts[k + 1].y - pts[k].y;
+        const double dz2 = pts[k + 1].z - pts[k].z;
+        const double d2 = std::sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2);
+        if (d1 > 0.05 && d2 > 0.05) {
+            const double cos_t = std::max(-1.0, std::min(1.0,
+                (dx1 * dx2 + dy1 * dy2 + dz1 * dz2) / (d1 * d2)));
+            const double weight = std::min(1.0, d1 / 0.45) * std::min(1.0, d2 / 0.45);
+            tot += 1.8 * weight * std::max(0.0, 0.5 - 0.5 * cos_t);
+        }
+    }
+    return tot;
+}
+
 std::vector<std::vector<std::size_t> > generateRouteCandidates(
         const geometry_msgs::Point& start_pos,
         const geometry_msgs::Quaternion& start_ori,
@@ -751,7 +955,8 @@ std::vector<std::vector<std::size_t> > generateRouteCandidates(
         const CheckpointTarget* goal,
         const geometry_msgs::Quaternion& goal_ori,
         const std::vector<std::size_t>& base_order,
-        std::size_t max_cands) {
+        std::size_t max_cands,
+        const PhysLegTables* phys_tables_ptr = nullptr) {
     const std::size_t count = remaining.size();
     std::vector<geometry_msgs::Point> rem_pos(count);
     for (std::size_t i = 0; i < count; ++i) {
@@ -760,20 +965,39 @@ std::vector<std::vector<std::size_t> > generateRouteCandidates(
     const geometry_msgs::Point* goal_pos = goal ? &goal->pose.pose.position : nullptr;
     const geometry_msgs::Quaternion* goal_ori_ptr = goal ? &goal_ori : nullptr;
 
-    std::vector<double> p_start(count);
-    std::vector<double> p_end(count, 0.0);
-    std::vector<std::vector<double> > p_leg(count, std::vector<double>(count, 0.0));
+    double sig[3];
+    double basis[3][3];
+    computeRouteSvdBasis(start_pos, rem_pos, goal_pos, sig, basis);
+    const double ratio_12 = std::min(6.0, sig[0] / std::max(0.25, sig[1]));
+    std::vector<std::array<double, 3> > z_pts(count);
     for (std::size_t i = 0; i < count; ++i) {
-        p_start[i] = physLegTime(start_pos, start_ori, rem_pos[i], rem_oris[i]);
-        if (goal_pos && goal_ori_ptr) {
-            p_end[i] = physLegTime(rem_pos[i], rem_oris[i], *goal_pos, *goal_ori_ptr);
-        }
-        for (std::size_t j = 0; j < count; ++j) {
-            if (i != j) {
-                p_leg[i][j] = physLegTime(rem_pos[i], rem_oris[i], rem_pos[j], rem_oris[j]);
-            }
+        const double d[3] = {
+            rem_pos[i].x - start_pos.x, rem_pos[i].y - start_pos.y, rem_pos[i].z - start_pos.z
+        };
+        for (int k = 0; k < 3; ++k) {
+            z_pts[i][k] = d[0] * basis[k][0] + d[1] * basis[k][1] + d[2] * basis[k][2];
         }
     }
+    std::array<double, 3> z_goal = {{0.0, 0.0, 0.0}};
+    if (goal_pos) {
+        const double dg[3] = {
+            goal_pos->x - start_pos.x, goal_pos->y - start_pos.y, goal_pos->z - start_pos.z
+        };
+        for (int k = 0; k < 3; ++k) {
+            z_goal[k] = dg[0] * basis[k][0] + dg[1] * basis[k][1] + dg[2] * basis[k][2];
+        }
+    }
+
+    PhysLegTables owned_tables;
+    if (!phys_tables_ptr) {
+        owned_tables = computePhysLegTables(
+            start_pos, start_ori, rem_pos, rem_oris, goal_pos, goal_ori_ptr);
+        phys_tables_ptr = &owned_tables;
+    }
+    const PhysLegTables& phys_tables = *phys_tables_ptr;
+    const std::vector<double>& p_start = phys_tables.start;
+    const std::vector<double>& p_end = phys_tables.end;
+    const std::vector<std::vector<double> >& p_leg = phys_tables.leg;
     const std::vector<std::size_t> order_phys = solveTspOrder(count, p_start, p_leg, p_end);
     const std::vector<std::size_t> order_dist = buildOrderWithFn(
         start_pos, start_ori, rem_pos, rem_oris, goal_pos, goal_ori_ptr,
@@ -792,51 +1016,88 @@ std::vector<std::vector<std::size_t> > generateRouteCandidates(
             return pointDistance(p1, p2) / 0.38 + 0.55 * ang;
         });
 
+    const double lat_scale = 0.25 * std::min(2.0, std::max(0.5, ratio_12 / 3.0));
+    std::vector<double> svd_sc(count);
+    std::vector<double> svd_ec(count, 0.0);
+    std::vector<std::vector<double> > svd_lc(count, std::vector<double>(count, 0.0));
+    for (std::size_t i = 0; i < count; ++i) {
+        svd_sc[i] = p_start[i] + lat_scale * std::sqrt(z_pts[i][1] * z_pts[i][1] + z_pts[i][2] * z_pts[i][2]);
+        if (goal_pos) {
+            const double dy = z_goal[1] - z_pts[i][1];
+            const double dz = z_goal[2] - z_pts[i][2];
+            svd_ec[i] = p_end[i] + lat_scale * std::sqrt(dy * dy + dz * dz);
+        }
+        for (std::size_t j = 0; j < count; ++j) {
+            if (i != j) {
+                const double dy = z_pts[j][1] - z_pts[i][1];
+                const double dz = z_pts[j][2] - z_pts[i][2];
+                svd_lc[i][j] = p_leg[i][j] + lat_scale * std::sqrt(dy * dy + dz * dz);
+            }
+        }
+    }
+    const std::vector<std::size_t> order_svd_dp = solveTspOrder(count, svd_sc, svd_lc, svd_ec);
+
+    std::vector<std::size_t> pool_svd(count);
+    for (std::size_t k = 0; k < count; ++k) pool_svd[k] = k;
+    std::vector<std::size_t> order_svd_fwd;
+    order_svd_fwd.reserve(count);
+    geometry_msgs::Point p_cur = start_pos;
+    std::array<double, 3> z_cur = {{0.0, 0.0, 0.0}};
+    while (!pool_svd.empty()) {
+        std::size_t best_j = 0;
+        double best_c = std::numeric_limits<double>::infinity();
+        for (std::size_t j = 0; j < pool_svd.size(); ++j) {
+            const std::size_t i = pool_svd[j];
+            const double d = pointDistance(p_cur, rem_pos[i]);
+            const double dz1 = z_pts[i][0] - z_cur[0];
+            const double dy = z_pts[i][1] - z_cur[1];
+            const double dz = z_pts[i][2] - z_cur[2];
+            const double dlat = std::sqrt(dy * dy + dz * dz);
+            const double c = d + (dz1 < -0.20 ? 1.6 * (-dz1) : 0.0) + 0.35 * dlat;
+            if (c < best_c) {
+                best_c = c;
+                best_j = j;
+            }
+        }
+        const std::size_t best_i = pool_svd[best_j];
+        order_svd_fwd.push_back(best_i);
+        p_cur = rem_pos[best_i];
+        z_cur = z_pts[best_i];
+        pool_svd.erase(pool_svd.begin() + static_cast<std::ptrdiff_t>(best_j));
+    }
+
+    std::vector<std::size_t> order_svd_strict(count);
+    for (std::size_t k = 0; k < count; ++k) order_svd_strict[k] = k;
+    std::sort(order_svd_strict.begin(), order_svd_strict.end(),
+              [&](std::size_t a, std::size_t b) {
+                  const long long ba = static_cast<long long>(std::floor(z_pts[a][0] * 10.0 + 0.5));
+                  const long long bb = static_cast<long long>(std::floor(z_pts[b][0] * 10.0 + 0.5));
+                  if (ba != bb) return ba < bb;
+                  const double ra = z_pts[a][1] * z_pts[a][1] + z_pts[a][2] * z_pts[a][2];
+                  const double rb = z_pts[b][1] * z_pts[b][1] + z_pts[b][2] * z_pts[b][2];
+                  if (ra != rb) return ra < rb;
+                  return a < b;
+              });
+
     std::vector<std::size_t> rev_base(base_order.rbegin(), base_order.rend());
     std::vector<std::size_t> rev_phys(order_phys.rbegin(), order_phys.rend());
     std::vector<std::vector<std::size_t> > seeds;
     std::set<std::vector<std::size_t> > seen;
-    const std::vector<std::size_t>* seed_ptrs[6] = {
-        &base_order, &rev_base, &order_phys, &rev_phys, &order_dist, &order_iso
+    const std::vector<std::size_t>* seed_ptrs[9] = {
+        &base_order, &rev_base, &order_phys, &rev_phys, &order_dist, &order_iso,
+        &order_svd_dp, &order_svd_fwd, &order_svd_strict
     };
-    for (int k = 0; k < 6; ++k) {
+    for (int k = 0; k < 9; ++k) {
         if (seen.insert(*seed_ptrs[k]).second) {
             seeds.push_back(*seed_ptrs[k]);
         }
     }
 
-    const auto scoreSeq = [&](const std::vector<std::size_t>& seq) -> double {
-        double tot = p_start[seq.front()] + p_end[seq.back()];
-        for (std::size_t k = 0; k + 1 < seq.size(); ++k) {
-            tot += p_leg[seq[k]][seq[k + 1]];
-        }
-        std::vector<geometry_msgs::Point> pts;
-        pts.reserve(seq.size() + 2);
-        pts.push_back(start_pos);
-        for (std::size_t k = 0; k < seq.size(); ++k) pts.push_back(rem_pos[seq[k]]);
-        if (goal_pos) pts.push_back(*goal_pos);
-        for (std::size_t k = 1; k + 1 < pts.size(); ++k) {
-            const double dx1 = pts[k].x - pts[k - 1].x;
-            const double dy1 = pts[k].y - pts[k - 1].y;
-            const double dz1 = pts[k].z - pts[k - 1].z;
-            const double d1 = std::sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1);
-            const double dx2 = pts[k + 1].x - pts[k].x;
-            const double dy2 = pts[k + 1].y - pts[k].y;
-            const double dz2 = pts[k + 1].z - pts[k].z;
-            const double d2 = std::sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2);
-            if (d1 > 0.05 && d2 > 0.05) {
-                const double cos_t = std::max(-1.0, std::min(1.0,
-                    (dx1 * dx2 + dy1 * dy2 + dz1 * dz2) / (d1 * d2)));
-                const double weight = std::min(1.0, d1 / 0.45) * std::min(1.0, d2 / 0.45);
-                tot += 1.8 * weight * std::max(0.0, 0.5 - 0.5 * cos_t);
-            }
-        }
-        return tot;
-    };
-
     std::vector<std::pair<double, std::vector<std::size_t> > > neighbors;
-    const std::vector<std::size_t>* expand_ptrs[3] = {&base_order, &rev_base, &order_phys};
-    for (int b = 0; b < 3; ++b) {
+    const std::vector<std::size_t>* expand_ptrs[5] = {
+        &base_order, &rev_base, &order_phys, &order_svd_dp, &order_svd_fwd
+    };
+    for (int b = 0; b < 5; ++b) {
         const std::vector<std::size_t>& seed = *expand_ptrs[b];
         const std::size_t m = seed.size();
         for (std::size_t i = 0; i + 1 < m; ++i) {
@@ -844,7 +1105,8 @@ std::vector<std::vector<std::size_t> > generateRouteCandidates(
                 std::vector<std::size_t> cand = seed;
                 std::reverse(cand.begin() + i, cand.begin() + j + 1);
                 if (seen.insert(cand).second) {
-                    neighbors.push_back(std::make_pair(scoreSeq(cand), cand));
+                    neighbors.push_back(std::make_pair(
+                        scoreRouteSequence(cand, start_pos, rem_pos, goal_pos, phys_tables), cand));
                 }
             }
         }
@@ -863,17 +1125,14 @@ std::vector<std::vector<std::size_t> > generateRouteCandidates(
                 cand.push_back(item);
                 for (std::size_t k = j; k < stripped.size(); ++k) cand.push_back(stripped[k]);
                 if (seen.insert(cand).second) {
-                    neighbors.push_back(std::make_pair(scoreSeq(cand), cand));
+                    neighbors.push_back(std::make_pair(
+                        scoreRouteSequence(cand, start_pos, rem_pos, goal_pos, phys_tables), cand));
                 }
             }
         }
     }
 
-    std::sort(neighbors.begin(), neighbors.end(),
-              [](const std::pair<double, std::vector<std::size_t> >& a,
-                 const std::pair<double, std::vector<std::size_t> >& b) {
-                  return a.first < b.first;
-              });
+    std::sort(neighbors.begin(), neighbors.end());
     for (std::size_t k = 0; k < neighbors.size() && seeds.size() < max_cands; ++k) {
         seeds.push_back(neighbors[k].second);
     }
@@ -1163,8 +1422,8 @@ double fastSimulateRoute(
             }
 
             const double s_far = smoothstep(0.40, 0.70, dist) * (1.0 - smoothstep(120.0, 150.0, ang_deg));
-            const double stb = (1.0 - smoothstep(0.030, 0.065, sp_ema)) *
-                               (1.0 - smoothstep(0.025, 0.055, std::max(0.0, va)));
+            const double stb = (1.0 - smoothstep(0.016, 0.036, sp_ema)) *
+                               (1.0 - smoothstep(0.014, 0.032, std::max(0.0, va)));
             const double s_close = (1.0 - smoothstep(0.08, 0.22, dist)) * stb;
             double base_tl = kWrenchFanTorqueLimit +
                              (kWrenchFanCloseTorqueLimit - kWrenchFanTorqueLimit) * s_close;
@@ -1234,6 +1493,8 @@ double fastSimulateRoute(
             }
 
             double vs = 0.0, vr0 = 0.0, vr1 = 0.0, vr2 = 0.0;
+            double far_boost = 0.0;
+            double v_cap_now = kWrenchLinearNearMaxSpeed;
             if (dist > 1e-6) {
                 if ((tick % avail_stride) == 0 || !have_filt) {
                     const double bdw0 = -dw0, bdw1 = -dw1, bdw2 = -dw2;
@@ -1269,12 +1530,19 @@ double fastSimulateRoute(
                 }
                 const double st = std::max(smoothstep(8.0, 25.0, ang_deg),
                                            smoothstep(0.08, 0.25, sp_ang));
-                const double es = kWrenchBrakeSafety + (kWrenchRotBrakeSafety - kWrenchBrakeSafety) * st;
-                const double ed = kWrenchNavDelayComp +
-                                  (kWrenchRotNavDelayComp - kWrenchNavDelayComp) * st;
+                far_boost = smoothstep(kWrenchFarBoostNearDist, kWrenchFarBoostFarDist, dist);
+                const double es = std::min(
+                    0.985,
+                    kWrenchBrakeSafety + (kWrenchRotBrakeSafety - kWrenchBrakeSafety) * st +
+                    kWrenchFarBrakeSafetyBoost * far_boost);
+                const double ed = (kWrenchNavDelayComp +
+                                   (kWrenchRotNavDelayComp - kWrenchNavDelayComp) * st) *
+                                  (1.0 - kWrenchFarDelayRelax * far_boost);
                 const double ab = (filt_avail * es) * inv_m;
                 const double de = std::max(0.0, dist - ed * std::max(0.0, va));
-                vs = std::min(kLinearMaxSpeed,
+                v_cap_now = kWrenchLinearNearMaxSpeed +
+                            (kLinearMaxSpeed - kWrenchLinearNearMaxSpeed) * far_boost;
+                vs = std::min(v_cap_now,
                               std::min(std::sqrt(2.0 * ab * de), kLinearVelocityGain * de));
                 if (el < kWrenchStartRampTime) {
                     const double vai = std::max(0.0, va);
@@ -1290,11 +1558,13 @@ double fastSimulateRoute(
             } else {
                 ie0 *= ie_decay; ie1 *= ie_decay; ie2 *= ie_decay;
             }
-            const double nbz = 1.0 - smoothstep(0.32, 0.50, dist);
+            const double nbz = 1.0 - smoothstep(0.65, 1.55, dist);
             const double ov = smoothstep(-0.006, 0.020, va - vs);
-            const double ovm = smoothstep(kLinearMaxSpeed - 0.015, kLinearMaxSpeed + 0.015, sp_ema);
+            const double ovm = smoothstep(v_cap_now - 0.015, v_cap_now + 0.015, sp_ema);
             const double sbr = std::max(nbz * ov, ovm);
-            double ag = kLinearAccelGain + (kLinearBrakeAccelGain - kLinearAccelGain) * sbr;
+            double ag = kLinearAccelGain +
+                        kWrenchFarAccelGainBoost * far_boost * (1.0 - sbr) +
+                        (kLinearBrakeAccelGain - kLinearAccelGain) * sbr;
             const double stm = (1.0 - smoothstep(0.010, kWrenchTermGainDist, dist)) *
                                (1.0 - smoothstep(0.025, 0.065, sp_ema));
             ag += (kWrenchTermAccelGain - ag) * stm;
@@ -1311,15 +1581,15 @@ double fastSimulateRoute(
                 iz * m.qw + iw * m.qz + ix * m.qy - iy * m.qx,
                 b, mft);
 
-            const double sbl = (1.0 - smoothstep(0.45, 0.70, dist)) *
+            const double sbl = (1.0 - smoothstep(0.75, 1.65, dist)) *
                                smoothstep(-0.005, 0.025, va - vs);
-            const double alpf = kWrenchForceLpfAccel +
-                                (kWrenchForceLpfBrake - kWrenchForceLpfAccel) * sbl;
+            const double alpf_base = std::min(0.88, kWrenchForceLpfAccel + kWrenchFarLpfBoost * far_boost);
+            const double alpf = alpf_base + (kWrenchForceLpfBrake - alpf_base) * sbl;
             fb[0] = (1.0 - alpf) * pfb0 + alpf * fb[0];
             fb[1] = (1.0 - alpf) * pfb1 + alpf * fb[1];
             fb[2] = (1.0 - alpf) * pfb2 + alpf * fb[2];
-            const double sr = (kWrenchForceSlewAccel +
-                               (kWrenchForceSlewBrake - kWrenchForceSlewAccel) * sbl) * step_dt;
+            const double sr_base = kWrenchForceSlewAccel + kWrenchFarSlewBoost * far_boost;
+            const double sr = (sr_base + (kWrenchForceSlewBrake - sr_base) * sbl) * step_dt;
             const double df0 = fb[0] - pfb0, df1 = fb[1] - pfb1, df2 = fb[2] - pfb2;
             const double dfn = std::sqrt(df0 * df0 + df1 * df1 + df2 * df2);
             if (dfn > sr && dfn > 1e-12) {
@@ -1864,9 +2134,20 @@ private:
 
             if (wrench_runtime_ && count >= 4) {
                 const CheckpointTarget* goal_ptr = has_goal ? &(*goal_it) : nullptr;
+                std::vector<geometry_msgs::Point> rem_pos(count);
+                for (std::size_t k = 0; k < count; ++k) {
+                    rem_pos[k] = remaining[k].pose.pose.position;
+                }
+                const geometry_msgs::Point* goal_pos =
+                    has_goal ? &goal_it->pose.pose.position : nullptr;
+                const geometry_msgs::Quaternion* goal_ori_ptr =
+                    has_goal ? &goal_orientation : nullptr;
+                const PhysLegTables phys_tables = computePhysLegTables(
+                    position, orientation, rem_pos, route_orientation, goal_pos, goal_ori_ptr);
                 const std::vector<std::vector<std::size_t> > cands = generateRouteCandidates(
                     position, orientation, remaining, route_orientation,
-                    goal_ptr, goal_orientation, best_order, kRouteRolloutCandidates);
+                    goal_ptr, goal_orientation, best_order, kRouteRolloutCandidates, &phys_tables);
+                best_order = cands[0];
                 const auto makeRoutePair = [&](const std::vector<std::size_t>& ord,
                                                std::vector<CheckpointTarget>* items_out,
                                                std::vector<geometry_msgs::Quaternion>* oris_out) {
@@ -1932,17 +2213,54 @@ private:
                     best_sim = nn_sim;
                     best_is_base = false;
                 }
-                for (int pass = 0; pass < 4; ++pass) {
+                std::set<std::vector<std::size_t> > seen_pol;
+                seen_pol.insert(best_order);
+                for (int pass = 0; pass < kRoutePolishPasses; ++pass) {
+                    std::vector<std::pair<double, std::vector<std::size_t> > > neigh;
+                    for (int k_len = 1; k_len <= 2; ++k_len) {
+                        const std::size_t kl = static_cast<std::size_t>(k_len);
+                        if (count < kl) continue;
+                        for (std::size_t i = 0; i + kl <= count; ++i) {
+                            std::vector<std::size_t> rest;
+                            rest.reserve(count - kl);
+                            for (std::size_t t = 0; t < i; ++t) rest.push_back(best_order[t]);
+                            for (std::size_t t = i + kl; t < count; ++t) rest.push_back(best_order[t]);
+                            for (std::size_t j = 0; j <= rest.size(); ++j) {
+                                std::vector<std::size_t> cand;
+                                cand.reserve(count);
+                                for (std::size_t t = 0; t < j; ++t) cand.push_back(rest[t]);
+                                for (std::size_t t = 0; t < kl; ++t) cand.push_back(best_order[i + t]);
+                                for (std::size_t t = j; t < rest.size(); ++t) cand.push_back(rest[t]);
+                                if (seen_pol.insert(cand).second) {
+                                    neigh.push_back(std::make_pair(
+                                        scoreRouteSequence(cand, position, rem_pos, goal_pos, phys_tables),
+                                        cand));
+                                }
+                            }
+                        }
+                    }
+                    for (std::size_t i = 0; i + 1 < count; ++i) {
+                        for (std::size_t j = i + 2; j <= count; ++j) {
+                            std::vector<std::size_t> cand = best_order;
+                            std::reverse(cand.begin() + static_cast<std::ptrdiff_t>(i),
+                                         cand.begin() + static_cast<std::ptrdiff_t>(j));
+                            if (seen_pol.insert(cand).second) {
+                                neigh.push_back(std::make_pair(
+                                    scoreRouteSequence(cand, position, rem_pos, goal_pos, phys_tables),
+                                    cand));
+                            }
+                        }
+                    }
+                    std::sort(neigh.begin(), neigh.end());
                     bool improved = false;
-                    for (std::size_t idx = 0; idx + 1 < count; ++idx) {
-                        std::vector<std::size_t> sw = best_order;
-                        std::swap(sw[idx], sw[idx + 1]);
-                        makeRoutePair(sw, &cand_items, &cand_oris);
-                        const double sw_sim = fastSimulateRoute(
+                    const std::size_t k_lim = std::min(kRoutePolishTopK, neigh.size());
+                    for (std::size_t k = 0; k < k_lim; ++k) {
+                        makeRoutePair(neigh[k].second, &cand_items, &cand_oris);
+                        const double cand_sim = fastSimulateRoute(
                             position, orientation, cand_items, cand_oris, sim_mode_, best_sim);
-                        if (sw_sim < best_sim - 1e-6) {
-                            best_order = sw;
-                            best_sim = sw_sim;
+                        if (cand_sim < best_sim - 1e-4) {
+                            best_order = neigh[k].second;
+                            best_sim = cand_sim;
                             best_is_base = false;
                             improved = true;
                         }
@@ -2467,8 +2785,8 @@ private:
             // and high close-hover torque only once nearly stationary so braking headroom is preserved.
             const double s_far = smoothstep(0.40, 0.70, dist) * (1.0 - smoothstep(120.0, 150.0, ang_deg));
             const double safe_to_boost =
-                (1.0 - smoothstep(0.030, 0.065, speed_ema)) *
-                (1.0 - smoothstep(0.025, 0.055, std::max(0.0, v_along)));
+                (1.0 - smoothstep(0.016, 0.036, speed_ema)) *
+                (1.0 - smoothstep(0.014, 0.032, std::max(0.0, v_along)));
             const double s_close = (1.0 - smoothstep(0.08, 0.22, dist)) * safe_to_boost;
             double base_tl = kWrenchFanTorqueLimit +
                 (kWrenchFanCloseTorqueLimit - kWrenchFanTorqueLimit) * s_close;
@@ -2535,6 +2853,8 @@ private:
 
             // Latency-compensated braking using worst of current and target orientations.
             double v_speed = 0.0;
+            double far_boost = 0.0;
+            double v_cap_now = kWrenchLinearNearMaxSpeed;
             std::array<double, 3> v_ref{{0.0, 0.0, 0.0}};
             if (dist > 1e-6) {
                 const std::array<double, 3> brake_dir_world{{-dir_world[0], -dir_world[1], -dir_world[2]}};
@@ -2558,18 +2878,25 @@ private:
                     filt_avail = (1.0 - kWrenchAvailUpAlpha) * filt_avail +
                                  kWrenchAvailUpAlpha * raw_avail;
                 }
-                // Rotation-aware braking: push higher braking when aligned, keep margin while turning.
+                // Rotation-aware braking: push higher braking when aligned, boost far speed/headroom cleanly.
                 const double s_turning = std::max(
                     smoothstep(8.0, 25.0, ang_deg),
                     smoothstep(0.08, 0.25, speed_ang));
-                const double eff_safety = kWrenchBrakeSafety +
-                    (kWrenchRotBrakeSafety - kWrenchBrakeSafety) * s_turning;
-                const double eff_delay = kWrenchNavDelayComp +
-                    (kWrenchRotNavDelayComp - kWrenchNavDelayComp) * s_turning;
+                far_boost = smoothstep(kWrenchFarBoostNearDist, kWrenchFarBoostFarDist, dist);
+                const double eff_safety = std::min(
+                    0.985,
+                    kWrenchBrakeSafety +
+                    (kWrenchRotBrakeSafety - kWrenchBrakeSafety) * s_turning +
+                    kWrenchFarBrakeSafetyBoost * far_boost);
+                const double eff_delay = (kWrenchNavDelayComp +
+                    (kWrenchRotNavDelayComp - kWrenchNavDelayComp) * s_turning) *
+                    (1.0 - kWrenchFarDelayRelax * far_boost);
                 const double a_brake = (filt_avail * eff_safety) / kBodyMass;
                 const double d_eff = std::max(0.0, dist - eff_delay * std::max(0.0, v_along));
+                v_cap_now = kWrenchLinearNearMaxSpeed +
+                            (kLinearMaxSpeed - kWrenchLinearNearMaxSpeed) * far_boost;
                 v_speed = std::min(
-                    kLinearMaxSpeed,
+                    v_cap_now,
                     std::min(std::sqrt(2.0 * a_brake * d_eff), kLinearVelocityGain * d_eff));
                 if (elapsed < kWrenchStartRampTime) {
                     const double ramp_s = smoothstep(0.0, kWrenchStartRampTime, elapsed);
@@ -2590,13 +2917,15 @@ private:
                 int_err[1] *= 0.85;
                 int_err[2] *= 0.85;
             }
-            const double near_brake_zone = 1.0 - smoothstep(0.32, 0.50, dist);
+            const double near_brake_zone = 1.0 - smoothstep(0.65, 1.55, dist);
             const double over_v = smoothstep(-0.006, 0.020, v_along - v_speed);
             const double over_vmax = smoothstep(
-                kLinearMaxSpeed - 0.015, kLinearMaxSpeed + 0.015, speed_ema);
+                v_cap_now - 0.015, v_cap_now + 0.015, speed_ema);
             const double s_br = std::max(near_brake_zone * over_v, over_vmax);
             double accel_gain =
-                kLinearAccelGain + (kLinearBrakeAccelGain - kLinearAccelGain) * s_br;
+                kLinearAccelGain +
+                kWrenchFarAccelGainBoost * far_boost * (1.0 - s_br) +
+                (kLinearBrakeAccelGain - kLinearAccelGain) * s_br;
             // Taper feedback gain near rest so 0.1s nav delay never induces terminal chatter.
             const double s_term =
                 (1.0 - smoothstep(0.010, kWrenchTermGainDist, dist)) *
@@ -2612,14 +2941,14 @@ private:
                 scaleForceForFanLimit(rotateVector(f_world, q_m_conj), t_body);
 
             const double s_br_lpf =
-                (1.0 - smoothstep(0.45, 0.70, dist)) * smoothstep(-0.005, 0.025, v_along - v_speed);
-            const double a_lpf =
-                kWrenchForceLpfAccel + (kWrenchForceLpfBrake - kWrenchForceLpfAccel) * s_br_lpf;
+                (1.0 - smoothstep(0.75, 1.65, dist)) * smoothstep(-0.005, 0.025, v_along - v_speed);
+            const double a_lpf_base = std::min(0.88, kWrenchForceLpfAccel + kWrenchFarLpfBoost * far_boost);
+            const double a_lpf = a_lpf_base + (kWrenchForceLpfBrake - a_lpf_base) * s_br_lpf;
             for (int i = 0; i < 3; ++i) {
                 f_body[i] = (1.0 - a_lpf) * prev_fb[i] + a_lpf * f_body[i];
             }
-            const double slew_rate =
-                kWrenchForceSlewAccel + (kWrenchForceSlewBrake - kWrenchForceSlewAccel) * s_br_lpf;
+            const double slew_base = kWrenchForceSlewAccel + kWrenchFarSlewBoost * far_boost;
+            const double slew_rate = slew_base + (kWrenchForceSlewBrake - slew_base) * s_br_lpf;
             f_body = scaleForceForFanLimit(
                 slewLimitVec3(f_body, prev_fb, slew_rate * step_dt), t_body);
 

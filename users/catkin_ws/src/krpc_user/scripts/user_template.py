@@ -33,37 +33,45 @@ class UserTemplate:
     WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT = 0.050
     WRENCH_FAN_BRAKE_TORQUE_LIMIT = 0.011
     WRENCH_CONTROL_DT = 0.02
-    LINEAR_MAX_SPEED = 0.85
-    LINEAR_VELOCITY_GAIN = 7.50
-    LINEAR_ACCEL_GAIN = 9.50
-    LINEAR_BRAKE_ACCEL_GAIN = 12.00
-    WRENCH_BRAKE_SAFETY = 0.950
+    LINEAR_MAX_SPEED = 1.05
+    WRENCH_LINEAR_NEAR_MAX_SPEED = 0.85
+    LINEAR_VELOCITY_GAIN = 9.60
+    LINEAR_ACCEL_GAIN = 12.20
+    LINEAR_BRAKE_ACCEL_GAIN = 13.80
+    WRENCH_FAR_BOOST_NEAR_DIST = 0.78
+    WRENCH_FAR_BOOST_FAR_DIST = 1.65
+    WRENCH_FAR_ACCEL_GAIN_BOOST = 7.50
+    WRENCH_FAR_BRAKE_SAFETY_BOOST = 0.0
+    WRENCH_FAR_DELAY_RELAX = 0.0
+    WRENCH_FAR_LPF_BOOST = 0.26
+    WRENCH_FAR_SLEW_BOOST = 1.50
+    WRENCH_BRAKE_SAFETY = 0.928
     WRENCH_ROT_BRAKE_SAFETY = 0.880
-    WRENCH_NAV_DELAY_COMP = 0.154
+    WRENCH_NAV_DELAY_COMP = 0.172
     WRENCH_ROT_NAV_DELAY_COMP = 0.188
     ANGULAR_MAX_SPEED = 1.40
     ANGULAR_RATE_GAIN = 3.30
     ANGULAR_TORQUE_GAIN = 5.80
-    WRENCH_ROT_LAG_COMP = 0.105
-    WRENCH_ROT_ALPHA_FACTOR = 0.89
+    WRENCH_ROT_LAG_COMP = 0.122
+    WRENCH_ROT_ALPHA_FACTOR = 0.78
     WRENCH_POS_TOL = 0.068
     WRENCH_ATT_TOL_DEG = 6.8
-    WRENCH_VEL_TOL = 0.070
+    WRENCH_VEL_TOL = 0.072
     WRENCH_OMEGA_TOL = 0.090
-    WRENCH_FAST_VEL_TOL = 0.050
-    WRENCH_HOLD_TIME = 0.075
-    WRENCH_FAST_HOLD_TIME = 0.05
+    WRENCH_FAST_VEL_TOL = 0.056
+    WRENCH_HOLD_TIME = 0.055
+    WRENCH_FAST_HOLD_TIME = 0.038
     WRENCH_ROT_FAR_DIST = 0.85
     WRENCH_ROT_NEAR_DIST = 0.35
     WRENCH_ROT_FAR_SCALE = 0.06
     WRENCH_VEL_EMA_ALPHA = 0.34
-    WRENCH_FORCE_LPF_ACCEL = 0.54
+    WRENCH_FORCE_LPF_ACCEL = 0.65
     WRENCH_FORCE_LPF_BRAKE = 0.76
-    WRENCH_FORCE_SLEW_ACCEL = 1.40
+    WRENCH_FORCE_SLEW_ACCEL = 2.00
     WRENCH_FORCE_SLEW_BRAKE = 2.65
     WRENCH_TORQUE_SLEW = 0.030
     WRENCH_CLOSE_TORQUE_SLEW = 0.060
-    WRENCH_START_RAMP_TIME = 0.03
+    WRENCH_START_RAMP_TIME = 0.02
     WRENCH_TERM_GAIN_DIST = 0.045
     WRENCH_TERM_ACCEL_GAIN = 2.60
     WRENCH_AVAIL_UP_ALPHA = 0.18
@@ -77,7 +85,7 @@ class UserTemplate:
     WRENCH_SOFT_CRIT_TOL_DEG = 6.9
     WRENCH_SOFT_VEL_TOL = 0.070
     WRENCH_SOFT_OMEGA_TOL = 0.092
-    WRENCH_SOFT_HOLD_TIME = 0.10
+    WRENCH_SOFT_HOLD_TIME = 0.08
 
     # 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
     FAN_WP = (
@@ -127,10 +135,12 @@ class UserTemplate:
     ROT_CRUISE_ANGLE = 0.9
     ROT_CRUISE_SPEED = 0.45
     ROUTE_SETTLE_TIME = 1.2
-    ROUTE_ROLLOUT_CANDIDATES = 10
-    ROUTE_ROLLOUT_DT = 0.035
+    ROUTE_ROLLOUT_CANDIDATES = 12
+    ROUTE_ROLLOUT_DT = 0.045
     ROUTE_ROLLOUT_AVAIL_STRIDE = 2
-    ROUTE_ROLLOUT_SWITCH_MARGIN = 0.35
+    ROUTE_ROLLOUT_SWITCH_MARGIN = 0.10
+    ROUTE_POLISH_PASSES = 2
+    ROUTE_POLISH_TOP_K = 10
     STABLE_LINEAR_SPEED = 0.068
     STABLE_ANGULAR_SPEED = 0.088
     STABLE_HOLD_TIME = 0.10
@@ -875,43 +885,169 @@ class UserTemplate:
                         improved = True
         return order
 
+    @staticmethod
+    def _svd_3x3_sym_jacobi(mat):
+        """Exact 3x3 symmetric eigendecomposition (V^T A V = diag) via cyclic Jacobi."""
+        a = [[float(mat[r][c]) for c in range(3)] for r in range(3)]
+        v = [[1.0 if r == c else 0.0 for c in range(3)] for r in range(3)]
+        for _ in range(32):
+            p, q, mx = 0, 1, abs(a[0][1])
+            for r, c in ((0, 2), (1, 2)):
+                val = abs(a[r][c])
+                if val > mx:
+                    p, q, mx = r, c, val
+            if mx < 1e-12:
+                break
+            diff = a[q][q] - a[p][p]
+            if abs(diff) < 1e-15:
+                t = 1.0
+            else:
+                tau = diff / (2.0 * a[p][q])
+                t = (1.0 / (abs(tau) + math.sqrt(1.0 + tau * tau))) * (1.0 if tau >= 0.0 else -1.0)
+            c = 1.0 / math.sqrt(1.0 + t * t)
+            s = t * c
+            tau_r = s / (1.0 + c)
+            apq = a[p][q]
+            a[p][q] = a[q][p] = 0.0
+            a[p][p] -= t * apq
+            a[q][q] += t * apq
+            for r in range(3):
+                if r != p and r != q:
+                    arp, arq = a[r][p], a[r][q]
+                    nrp = arp - s * (arq + tau_r * arp)
+                    nrq = arq + s * (arp - tau_r * arq)
+                    a[r][p] = a[p][r] = nrp
+                    a[r][q] = a[q][r] = nrq
+            for r in range(3):
+                vrp, vrq = v[r][p], v[r][q]
+                v[r][p] = vrp - s * (vrq + tau_r * vrp)
+                v[r][q] = vrq + s * (vrp - tau_r * vrq)
+        idx = sorted(range(3), key=lambda k: -a[k][k])
+        sig = [math.sqrt(max(0.0, a[k][k])) for k in idx]
+        axes = [[v[r][k] for r in range(3)] for k in idx]
+        return sig, axes
+
     @classmethod
-    def _generate_route_candidates(cls, start_pos, start_ori, remaining, rem_oris,
-                                   goal, goal_ori, base_order, max_cands):
-        """Build diverse candidate orderings (global metrics + Or-opt/2-opt neighbors)."""
-        count = len(remaining)
-        all_pos = [item['position'] for item in remaining]
-        all_ori = list(rem_oris)
-        if goal is not None:
-            all_pos.append(goal['position'])
-            all_ori.append(goal_ori)
+    def _compute_route_svd_basis(cls, start_pos, pts, goal_pos):
+        """Right singular vectors V=[v1,v2,v3] and singular values of checkpoint cloud."""
+        n = len(pts)
+        if n <= 0:
+            return [0.0, 0.0, 0.0], ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
+        mean_p = [sum(p[k] for p in pts) / n for k in range(3)]
+        cov = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        for p in pts:
+            d = [p[k] - mean_p[k] for k in range(3)]
+            for r in range(3):
+                for c in range(3):
+                    cov[r][c] += d[r] * d[c]
+        sig, axes = cls._svd_3x3_sym_jacobi(cov)
+        v1, v2 = axes[0], axes[1]
+        ref = ([goal_pos[k] - start_pos[k] for k in range(3)]
+               if goal_pos is not None else [mean_p[k] - start_pos[k] for k in range(3)])
+        dot_ref1 = ref[0] * v1[0] + ref[1] * v1[1] + ref[2] * v1[2]
+        if dot_ref1 < -1e-12:
+            v1 = [-x for x in v1]
+        elif abs(dot_ref1) <= 1e-12:
+            dom1 = max(range(3), key=lambda k: abs(v1[k]))
+            if v1[dom1] < 0.0:
+                v1 = [-x for x in v1]
+        dom2 = max(range(3), key=lambda k: abs(v2[k]))
+        if v2[dom2] < 0.0:
+            v2 = [-x for x in v2]
+        v3 = [
+            v1[1] * v2[2] - v1[2] * v2[1],
+            v1[2] * v2[0] - v1[0] * v2[2],
+            v1[0] * v2[1] - v1[1] * v2[0],
+        ]
+        return sig, (v1, v2, v3)
 
-        def build_order(cost_fn):
-            sc = [cost_fn(start_pos, start_ori, rem_pos, rem_ori)
-                  for rem_pos, rem_ori in zip(all_pos[:count], all_ori[:count])]
-            lc = [
-                [cost_fn(all_pos[i], all_ori[i], all_pos[j], all_ori[j]) if i != j else 0.0
-                 for j in range(count)]
-                for i in range(count)
-            ]
-            ec = [
-                cost_fn(all_pos[i], all_ori[i], goal['position'], goal_ori) if goal is not None else 0.0
-                for i in range(count)
-            ]
-            return cls._solve_tsp_order(count, sc, lc, ec)
-
-        p_start = [cls._phys_leg_time(start_pos, start_ori, all_pos[i], all_ori[i])
+    @classmethod
+    def _compute_phys_leg_tables(cls, start_pos, start_ori, rem_pos, rem_ori, goal_pos, goal_ori):
+        """Precompute physical leg-time tables used by route seeding and Or-opt/2-opt scoring."""
+        count = len(rem_pos)
+        p_start = [cls._phys_leg_time(start_pos, start_ori, rem_pos[i], rem_ori[i])
                    for i in range(count)]
         p_leg = [
-            [cls._phys_leg_time(all_pos[i], all_ori[i], all_pos[j], all_ori[j]) if i != j else 0.0
+            [cls._phys_leg_time(rem_pos[i], rem_ori[i], rem_pos[j], rem_ori[j]) if i != j else 0.0
              for j in range(count)]
             for i in range(count)
         ]
         p_end = [
-            cls._phys_leg_time(all_pos[i], all_ori[i], goal['position'], goal_ori)
-            if goal is not None else 0.0
+            cls._phys_leg_time(rem_pos[i], rem_ori[i], goal_pos, goal_ori)
+            if goal_pos is not None else 0.0
             for i in range(count)
         ]
+        return p_start, p_leg, p_end
+
+    @staticmethod
+    def _route_heuristic_score(seq, start_pos, rem_pos, goal_pos, phys_tables):
+        """Score a candidate sequence by physical leg sum plus sharp-corner momentum penalty."""
+        p_start, p_leg, p_end = phys_tables
+        tot = p_start[seq[0]] + p_end[seq[-1]]
+        for k in range(len(seq) - 1):
+            tot += p_leg[seq[k]][seq[k + 1]]
+        pts = [start_pos] + [rem_pos[k] for k in seq]
+        if goal_pos is not None:
+            pts.append(goal_pos)
+        for k in range(1, len(pts) - 1):
+            dx1 = pts[k][0] - pts[k - 1][0]
+            dy1 = pts[k][1] - pts[k - 1][1]
+            dz1 = pts[k][2] - pts[k - 1][2]
+            d1 = math.sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
+            dx2 = pts[k + 1][0] - pts[k][0]
+            dy2 = pts[k + 1][1] - pts[k][1]
+            dz2 = pts[k + 1][2] - pts[k][2]
+            d2 = math.sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2)
+            if d1 > 0.05 and d2 > 0.05:
+                cos_t = max(-1.0, min(1.0, (dx1 * dx2 + dy1 * dy2 + dz1 * dz2) / (d1 * d2)))
+                weight = min(1.0, d1 / 0.45) * min(1.0, d2 / 0.45)
+                tot += 1.8 * weight * max(0.0, 0.5 - 0.5 * cos_t)
+        return tot
+
+    @classmethod
+    def _generate_route_candidates(cls, start_pos, start_ori, remaining, rem_oris,
+                                   goal, goal_ori, base_order, max_cands, phys_tables=None):
+        """Build diverse candidate orderings (global metrics + SVD corridor + Or-opt/2-opt)."""
+        count = len(remaining)
+        rem_pos = [item['position'] for item in remaining]
+        goal_pos = goal['position'] if goal is not None else None
+
+        sig, (v1, v2, v3) = cls._compute_route_svd_basis(start_pos, rem_pos, goal_pos)
+        ratio_12 = min(6.0, sig[0] / max(0.25, sig[1]))
+        z_pts = []
+        for p in rem_pos:
+            d = [p[k] - start_pos[k] for k in range(3)]
+            z_pts.append((
+                d[0] * v1[0] + d[1] * v1[1] + d[2] * v1[2],
+                d[0] * v2[0] + d[1] * v2[1] + d[2] * v2[2],
+                d[0] * v3[0] + d[1] * v3[1] + d[2] * v3[2],
+            ))
+        z_goal = None
+        if goal_pos is not None:
+            dg = [goal_pos[k] - start_pos[k] for k in range(3)]
+            z_goal = (
+                dg[0] * v1[0] + dg[1] * v1[1] + dg[2] * v1[2],
+                dg[0] * v2[0] + dg[1] * v2[1] + dg[2] * v2[2],
+                dg[0] * v3[0] + dg[1] * v3[1] + dg[2] * v3[2],
+            )
+
+        def build_order(cost_fn):
+            sc = [cost_fn(start_pos, start_ori, rp, ro) for rp, ro in zip(rem_pos, rem_oris)]
+            lc = [
+                [cost_fn(rem_pos[i], rem_oris[i], rem_pos[j], rem_oris[j]) if i != j else 0.0
+                 for j in range(count)]
+                for i in range(count)
+            ]
+            ec = [
+                cost_fn(rem_pos[i], rem_oris[i], goal_pos, goal_ori) if goal_pos is not None else 0.0
+                for i in range(count)
+            ]
+            return cls._solve_tsp_order(count, sc, lc, ec)
+
+        if phys_tables is None:
+            phys_tables = cls._compute_phys_leg_tables(
+                start_pos, start_ori, rem_pos, rem_oris, goal_pos, goal_ori)
+        p_start, p_leg, p_end = phys_tables
         order_phys = cls._solve_tsp_order(count, p_start, p_leg, p_end)
         order_dist = build_order(lambda p1, q1, p2, q2: cls._distance_between(p1, p2))
         order_iso = build_order(lambda p1, q1, p2, q2: (
@@ -920,42 +1056,65 @@ class UserTemplate:
                 q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3])))))
         ))
 
+        lat_scale = 0.25 * min(2.0, max(0.5, ratio_12 / 3.0))
+        svd_sc = [
+            p_start[i] + lat_scale * math.sqrt(z_pts[i][1] ** 2 + z_pts[i][2] ** 2)
+            for i in range(count)
+        ]
+        svd_lc = [[0.0] * count for _ in range(count)]
+        for i in range(count):
+            for j in range(count):
+                if i != j:
+                    dlat = math.sqrt((z_pts[j][1] - z_pts[i][1]) ** 2 + (z_pts[j][2] - z_pts[i][2]) ** 2)
+                    svd_lc[i][j] = p_leg[i][j] + lat_scale * dlat
+        svd_ec = [
+            p_end[i] + (
+                lat_scale * math.sqrt((z_goal[1] - z_pts[i][1]) ** 2 + (z_goal[2] - z_pts[i][2]) ** 2)
+                if z_goal is not None else 0.0
+            )
+            for i in range(count)
+        ]
+        order_svd_dp = cls._solve_tsp_order(count, svd_sc, svd_lc, svd_ec)
+
+        pool_svd = list(range(count))
+        order_svd_fwd = []
+        p_cur = start_pos
+        z_cur = (0.0, 0.0, 0.0)
+        while pool_svd:
+            best_i = pool_svd[0]
+            best_c = float('inf')
+            for i in pool_svd:
+                d = cls._distance_between(p_cur, rem_pos[i])
+                dz1 = z_pts[i][0] - z_cur[0]
+                dlat = math.sqrt((z_pts[i][1] - z_cur[1]) ** 2 + (z_pts[i][2] - z_cur[2]) ** 2)
+                c = d + (1.6 * (-dz1) if dz1 < -0.20 else 0.0) + 0.35 * dlat
+                if c < best_c:
+                    best_c = c
+                    best_i = i
+            order_svd_fwd.append(best_i)
+            p_cur = rem_pos[best_i]
+            z_cur = z_pts[best_i]
+            pool_svd.remove(best_i)
+
+        order_svd_strict = sorted(
+            range(count),
+            key=lambda i: (math.floor(z_pts[i][0] * 10.0 + 0.5),
+                           z_pts[i][1] ** 2 + z_pts[i][2] ** 2, i),
+        )
+
         rev_base = list(reversed(base_order))
         rev_phys = list(reversed(order_phys))
         seeds = []
         seen = set()
-        for cand in (base_order, rev_base, order_phys, rev_phys, order_dist, order_iso):
+        for cand in (base_order, rev_base, order_phys, rev_phys, order_dist, order_iso,
+                     order_svd_dp, order_svd_fwd, order_svd_strict):
             tc = tuple(cand)
             if tc not in seen:
                 seen.add(tc)
                 seeds.append(cand)
 
-        goal_idx = count if goal is not None else None
-
-        def unit_step(a, b):
-            dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
-            d = math.sqrt(dx * dx + dy * dy + dz * dz)
-            return ((dx / d, dy / d, dz / d), d) if d > 1e-6 else ((0.0, 0.0, 0.0), 0.0)
-
-        # Rank local 2-opt/Or-opt neighbors by physical leg sum + corner momentum-reversal penalty.
-        def score_seq(seq):
-            tot = p_start[seq[0]] + p_end[seq[-1]]
-            for k in range(len(seq) - 1):
-                tot += p_leg[seq[k]][seq[k + 1]]
-            pts = [start_pos] + [all_pos[k] for k in seq]
-            if goal_idx is not None:
-                pts.append(all_pos[goal_idx])
-            for k in range(1, len(pts) - 1):
-                u1, d1 = unit_step(pts[k - 1], pts[k])
-                u2, d2 = unit_step(pts[k], pts[k + 1])
-                if d1 > 0.05 and d2 > 0.05:
-                    cos_t = max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2]))
-                    weight = min(1.0, d1 / 0.45) * min(1.0, d2 / 0.45)
-                    tot += 1.8 * weight * max(0.0, 0.5 - 0.5 * cos_t)
-            return tot
-
         neighbors = []
-        for seed in (base_order, rev_base, order_phys):
+        for seed in (base_order, rev_base, order_phys, order_svd_dp, order_svd_fwd):
             m = len(seed)
             for i in range(m - 1):
                 for j in range(i + 1, m):
@@ -963,7 +1122,8 @@ class UserTemplate:
                     tc = tuple(cand)
                     if tc not in seen:
                         seen.add(tc)
-                        neighbors.append((score_seq(cand), cand))
+                        neighbors.append((cls._route_heuristic_score(
+                            cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
             for i in range(m):
                 item = seed[i]
                 stripped = seed[:i] + seed[i + 1:]
@@ -974,9 +1134,10 @@ class UserTemplate:
                     tc = tuple(cand)
                     if tc not in seen:
                         seen.add(tc)
-                        neighbors.append((score_seq(cand), cand))
+                        neighbors.append((cls._route_heuristic_score(
+                            cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
 
-        neighbors.sort(key=lambda pair: pair[0])
+        neighbors.sort(key=lambda pair: (pair[0], pair[1]))
         for _, cand in neighbors[:max(0, max_cands - len(seeds))]:
             seeds.append(cand)
         return seeds[:max_cands]
@@ -1024,9 +1185,17 @@ class UserTemplate:
         wt1 = cls.FAN_WP[2][4]
         wt2 = cls.FAN_WP[0][5]
         v_max = cls.LINEAR_MAX_SPEED
+        v_near_max = cls.WRENCH_LINEAR_NEAR_MAX_SPEED
         kv_lin = cls.LINEAR_VELOCITY_GAIN
         ka_acc = cls.LINEAR_ACCEL_GAIN
         ka_brk = cls.LINEAR_BRAKE_ACCEL_GAIN
+        ka_far_add = cls.WRENCH_FAR_ACCEL_GAIN_BOOST
+        far_d_near = cls.WRENCH_FAR_BOOST_NEAR_DIST
+        far_d_far = cls.WRENCH_FAR_BOOST_FAR_DIST
+        far_brk_add = cls.WRENCH_FAR_BRAKE_SAFETY_BOOST
+        far_del_rel = cls.WRENCH_FAR_DELAY_RELAX
+        far_lpf_add = cls.WRENCH_FAR_LPF_BOOST
+        far_slew_add = cls.WRENCH_FAR_SLEW_BOOST
         ki_hov = cls.WRENCH_HOVER_KI
         mx_i = cls.WRENCH_HOVER_INT_LIMIT / max(1e-6, ki_hov)
         ang_wmax = cls.ANGULAR_MAX_SPEED
@@ -1229,7 +1398,7 @@ class UserTemplate:
                     hold_u = 0.0
 
                 s_far = smooth(0.40, 0.70, dist) * (1.0 - smooth(120.0, 150.0, ang_deg))
-                stb = (1.0 - smooth(0.030, 0.065, sp_ema)) * (1.0 - smooth(0.025, 0.055, va if va > 0.0 else 0.0))
+                stb = (1.0 - smooth(0.016, 0.036, sp_ema)) * (1.0 - smooth(0.014, 0.032, va if va > 0.0 else 0.0))
                 s_close = (1.0 - smooth(0.08, 0.22, dist)) * stb
                 base_tl = cls.WRENCH_FAN_TORQUE_LIMIT + (
                     cls.WRENCH_FAN_CLOSE_TORQUE_LIMIT - cls.WRENCH_FAN_TORQUE_LIMIT) * s_close
@@ -1318,18 +1487,22 @@ class UserTemplate:
                     else:
                         filt_avail = av_up_keep * filt_avail + av_up_a * ra
                     st = max(smooth(8.0, 25.0, ang_deg), smooth(0.08, 0.25, sp_ang))
-                    es = cls.WRENCH_BRAKE_SAFETY + (cls.WRENCH_ROT_BRAKE_SAFETY - cls.WRENCH_BRAKE_SAFETY) * st
-                    ed = nav_comp + (cls.WRENCH_ROT_NAV_DELAY_COMP - nav_comp) * st
+                    far_boost = smooth(far_d_near, far_d_far, dist)
+                    es = min(0.985, cls.WRENCH_BRAKE_SAFETY + (cls.WRENCH_ROT_BRAKE_SAFETY - cls.WRENCH_BRAKE_SAFETY) * st + far_brk_add * far_boost)
+                    ed = (nav_comp + (cls.WRENCH_ROT_NAV_DELAY_COMP - nav_comp) * st) * (1.0 - far_del_rel * far_boost)
                     ab = (filt_avail * es) * inv_m
                     de = dist - ed * (va if va > 0.0 else 0.0)
                     if de < 0.0:
                         de = 0.0
-                    vs = min(v_max, math.sqrt(2.0 * ab * de), kv_lin * de)
+                    v_cap_now = v_near_max + (v_max - v_near_max) * far_boost
+                    vs = min(v_cap_now, math.sqrt(2.0 * ab * de), kv_lin * de)
                     if el < cls.WRENCH_START_RAMP_TIME:
                         vai = va if va > 0.0 else 0.0
                         vs = vai + (vs - vai) * smooth(0.0, cls.WRENCH_START_RAMP_TIME, el)
                     vr0, vr1, vr2 = vs * dw0, vs * dw1, vs * dw2
                 else:
+                    far_boost = 0.0
+                    v_cap_now = v_near_max
                     vs = 0.0
                     vr0 = vr1 = vr2 = 0.0
 
@@ -1339,11 +1512,11 @@ class UserTemplate:
                     ie2 = max(-mx_i, min(mx_i, ie2 + dz * step_dt))
                 else:
                     ie0 *= ie_decay; ie1 *= ie_decay; ie2 *= ie_decay
-                nbz = 1.0 - smooth(0.32, 0.50, dist)
+                nbz = 1.0 - smooth(0.65, 1.55, dist)
                 ov = smooth(-0.006, 0.020, va - vs)
-                ovm = smooth(v_max - 0.015, v_max + 0.015, sp_ema)
+                ovm = smooth(v_cap_now - 0.015, v_cap_now + 0.015, sp_ema)
                 sbr = max(nbz * ov, ovm)
-                ag = ka_acc + (ka_brk - ka_acc) * sbr
+                ag = ka_acc + ka_far_add * far_boost * (1.0 - sbr) + (ka_brk - ka_acc) * sbr
                 stm = (1.0 - smooth(0.010, cls.WRENCH_TERM_GAIN_DIST, dist)) * (1.0 - smooth(0.025, 0.065, sp_ema))
                 ag += (cls.WRENCH_TERM_ACCEL_GAIN - ag) * stm
                 fw0 = ag * (vr0 - ve0) * mass + ki_hov * ie0
@@ -1358,12 +1531,14 @@ class UserTemplate:
                 fb2 = iz * mq3 + iw * mq2 + ix * mq1 - iy * mq0
                 fb0, fb1, fb2 = scale_force_fast(fb0, fb1, fb2, b0, b1, b2, b3, b4, b5, b6, b7, mft)
 
-                sbl = (1.0 - smooth(0.45, 0.70, dist)) * smooth(-0.005, 0.025, va - vs)
-                alpf = cls.WRENCH_FORCE_LPF_ACCEL + (cls.WRENCH_FORCE_LPF_BRAKE - cls.WRENCH_FORCE_LPF_ACCEL) * sbl
+                sbl = (1.0 - smooth(0.75, 1.65, dist)) * smooth(-0.005, 0.025, va - vs)
+                alpf_base = min(0.88, cls.WRENCH_FORCE_LPF_ACCEL + far_lpf_add * far_boost)
+                alpf = alpf_base + (cls.WRENCH_FORCE_LPF_BRAKE - alpf_base) * sbl
                 fb0 = (1.0 - alpf) * pfb0 + alpf * fb0
                 fb1 = (1.0 - alpf) * pfb1 + alpf * fb1
                 fb2 = (1.0 - alpf) * pfb2 + alpf * fb2
-                sr = (cls.WRENCH_FORCE_SLEW_ACCEL + (cls.WRENCH_FORCE_SLEW_BRAKE - cls.WRENCH_FORCE_SLEW_ACCEL) * sbl) * step_dt
+                sr_base = cls.WRENCH_FORCE_SLEW_ACCEL + far_slew_add * far_boost
+                sr = (sr_base + (cls.WRENCH_FORCE_SLEW_BRAKE - sr_base) * sbl) * step_dt
                 df0, df1, df2 = fb0 - pfb0, fb1 - pfb1, fb2 - pfb2
                 dfn = math.sqrt(df0 * df0 + df1 * df1 + df2 * df2)
                 if dfn > sr and dfn > 1e-12:
@@ -1457,9 +1632,15 @@ class UserTemplate:
                 count, start_costs, leg_costs, end_costs, fallback_dists=fallback_dists)
 
             if self._wrench_runtime and count >= 4:
+                rem_pos = [item['position'] for item in remaining]
+                goal_pos = goal['position'] if goal is not None else None
+                phys_tables = self._compute_phys_leg_tables(
+                    current_position, start_orientation, rem_pos, rem_oris, goal_pos, goal_ori)
                 cands = self._generate_route_candidates(
                     current_position, start_orientation, remaining, rem_oris,
-                    goal, goal_ori, best_order, self.ROUTE_ROLLOUT_CANDIDATES)
+                    goal, goal_ori, best_order, self.ROUTE_ROLLOUT_CANDIDATES,
+                    phys_tables=phys_tables)
+                best_order = list(cands[0])
                 curr_sim = self._fast_simulate_route(
                     current_position, start_orientation,
                     [remaining[i] for i in cands[0]] + ([goal] if goal is not None else []),
@@ -1497,19 +1678,39 @@ class UserTemplate:
                     best_order = nn_order
                     best_sim = nn_sim
                     best_is_base = False
-                for _ in range(4):
+                seen_pol = {tuple(best_order)}
+                for _ in range(self.ROUTE_POLISH_PASSES):
+                    neigh = []
+                    for k_len in (1, 2):
+                        for i in range(count - k_len + 1):
+                            seg = best_order[i:i + k_len]
+                            rest = best_order[:i] + best_order[i + k_len:]
+                            for j in range(len(rest) + 1):
+                                cand = rest[:j] + seg + rest[j:]
+                                tc = tuple(cand)
+                                if tc not in seen_pol:
+                                    seen_pol.add(tc)
+                                    neigh.append((self._route_heuristic_score(
+                                        cand, current_position, rem_pos, goal_pos, phys_tables), cand))
+                    for i in range(count - 1):
+                        for j in range(i + 2, count + 1):
+                            cand = best_order[:i] + list(reversed(best_order[i:j])) + best_order[j:]
+                            tc = tuple(cand)
+                            if tc not in seen_pol:
+                                seen_pol.add(tc)
+                                neigh.append((self._route_heuristic_score(
+                                    cand, current_position, rem_pos, goal_pos, phys_tables), cand))
+                    neigh.sort(key=lambda pair: (pair[0], pair[1]))
                     improved = False
-                    for idx in range(count - 1):
-                        sw = list(best_order)
-                        sw[idx], sw[idx + 1] = sw[idx + 1], sw[idx]
-                        sw_items = [remaining[i] for i in sw] + ([goal] if goal is not None else [])
-                        sw_oris = [rem_oris[i] for i in sw] + ([goal_ori] if goal_ori is not None else [])
-                        sw_sim = self._fast_simulate_route(
-                            current_position, start_orientation, sw_items, sw_oris,
+                    for _, cand in neigh[:self.ROUTE_POLISH_TOP_K]:
+                        ci = [remaining[i] for i in cand] + ([goal] if goal is not None else [])
+                        co = [rem_oris[i] for i in cand] + ([goal_ori] if goal is not None else [])
+                        csim = self._fast_simulate_route(
+                            current_position, start_orientation, ci, co,
                             sim_mode=self._sim_mode, cutoff=best_sim)
-                        if sw_sim < best_sim - 1e-6:
-                            best_order = sw
-                            best_sim = sw_sim
+                        if csim < best_sim - 1e-4:
+                            best_order = list(cand)
+                            best_sim = csim
                             best_is_base = False
                             improved = True
                     if not improved:
@@ -1814,8 +2015,8 @@ class UserTemplate:
                 # and high close-hover torque only once nearly stationary so braking headroom is preserved.
                 s_far = self._smoothstep(0.40, 0.70, dist) * (1.0 - self._smoothstep(120.0, 150.0, ang_deg))
                 safe_to_boost = (
-                    (1.0 - self._smoothstep(0.030, 0.065, speed_ema)) *
-                    (1.0 - self._smoothstep(0.025, 0.055, max(0.0, v_along)))
+                    (1.0 - self._smoothstep(0.016, 0.036, speed_ema)) *
+                    (1.0 - self._smoothstep(0.014, 0.032, max(0.0, v_along)))
                 )
                 s_close = (1.0 - self._smoothstep(0.08, 0.22, dist)) * safe_to_boost
                 base_tl = self.WRENCH_FAN_TORQUE_LIMIT + (
@@ -1905,14 +2106,24 @@ class UserTemplate:
                         self._smoothstep(8.0, 25.0, ang_deg),
                         self._smoothstep(0.08, 0.25, speed_ang),
                     )
-                    eff_safety = self.WRENCH_BRAKE_SAFETY + (
-                        self.WRENCH_ROT_BRAKE_SAFETY - self.WRENCH_BRAKE_SAFETY) * s_turning
-                    eff_delay = self.WRENCH_NAV_DELAY_COMP + (
-                        self.WRENCH_ROT_NAV_DELAY_COMP - self.WRENCH_NAV_DELAY_COMP) * s_turning
+                    far_boost = self._smoothstep(
+                        self.WRENCH_FAR_BOOST_NEAR_DIST, self.WRENCH_FAR_BOOST_FAR_DIST, dist)
+                    eff_safety = min(
+                        0.985,
+                        self.WRENCH_BRAKE_SAFETY + (
+                            self.WRENCH_ROT_BRAKE_SAFETY - self.WRENCH_BRAKE_SAFETY) * s_turning +
+                        self.WRENCH_FAR_BRAKE_SAFETY_BOOST * far_boost,
+                    )
+                    eff_delay = (
+                        self.WRENCH_NAV_DELAY_COMP + (
+                            self.WRENCH_ROT_NAV_DELAY_COMP - self.WRENCH_NAV_DELAY_COMP) * s_turning
+                    ) * (1.0 - self.WRENCH_FAR_DELAY_RELAX * far_boost)
                     a_brake = (filt_avail * eff_safety) / self.BODY_MASS
                     d_eff = max(0.0, dist - eff_delay * max(0.0, v_along))
+                    v_cap_now = self.WRENCH_LINEAR_NEAR_MAX_SPEED + (
+                        self.LINEAR_MAX_SPEED - self.WRENCH_LINEAR_NEAR_MAX_SPEED) * far_boost
                     v_speed = min(
-                        self.LINEAR_MAX_SPEED,
+                        v_cap_now,
                         math.sqrt(2.0 * a_brake * d_eff),
                         self.LINEAR_VELOCITY_GAIN * d_eff,
                     )
@@ -1922,6 +2133,8 @@ class UserTemplate:
                         v_speed = v_along_init + (v_speed - v_along_init) * ramp_s
                     v_ref = (v_speed * dir_world[0], v_speed * dir_world[1], v_speed * dir_world[2])
                 else:
+                    far_boost = 0.0
+                    v_cap_now = self.WRENCH_LINEAR_NEAR_MAX_SPEED
                     v_speed = 0.0
                     v_ref = (0.0, 0.0, 0.0)
 
@@ -1935,13 +2148,16 @@ class UserTemplate:
                 else:
                     int_err = [int_err[0] * 0.85, int_err[1] * 0.85, int_err[2] * 0.85]
 
-                near_brake_zone = 1.0 - self._smoothstep(0.32, 0.50, dist)
+                near_brake_zone = 1.0 - self._smoothstep(0.65, 1.55, dist)
                 over_v = self._smoothstep(-0.006, 0.020, v_along - v_speed)
                 over_vmax = self._smoothstep(
-                    self.LINEAR_MAX_SPEED - 0.015, self.LINEAR_MAX_SPEED + 0.015, speed_ema)
+                    v_cap_now - 0.015, v_cap_now + 0.015, speed_ema)
                 s_br = max(near_brake_zone * over_v, over_vmax)
-                accel_gain = self.LINEAR_ACCEL_GAIN + (
-                    self.LINEAR_BRAKE_ACCEL_GAIN - self.LINEAR_ACCEL_GAIN) * s_br
+                accel_gain = (
+                    self.LINEAR_ACCEL_GAIN +
+                    self.WRENCH_FAR_ACCEL_GAIN_BOOST * far_boost * (1.0 - s_br) +
+                    (self.LINEAR_BRAKE_ACCEL_GAIN - self.LINEAR_ACCEL_GAIN) * s_br
+                )
                 # Taper feedback gain near rest so 0.1s nav delay never induces terminal chatter.
                 s_term = ((1.0 - self._smoothstep(0.010, self.WRENCH_TERM_GAIN_DIST, dist)) *
                           (1.0 - self._smoothstep(0.025, 0.065, speed_ema)))
@@ -1960,13 +2176,13 @@ class UserTemplate:
                 f_body = list(self._scale_force_for_fan_limit(
                     self._rotate_vector(f_world, q_m_conj), t_body))
 
-                s_br_lpf = (1.0 - self._smoothstep(0.45, 0.70, dist)) * self._smoothstep(
+                s_br_lpf = (1.0 - self._smoothstep(0.75, 1.65, dist)) * self._smoothstep(
                     -0.005, 0.025, v_along - v_speed)
-                a_lpf = self.WRENCH_FORCE_LPF_ACCEL + (
-                    self.WRENCH_FORCE_LPF_BRAKE - self.WRENCH_FORCE_LPF_ACCEL) * s_br_lpf
+                a_lpf_base = min(0.88, self.WRENCH_FORCE_LPF_ACCEL + self.WRENCH_FAR_LPF_BOOST * far_boost)
+                a_lpf = a_lpf_base + (self.WRENCH_FORCE_LPF_BRAKE - a_lpf_base) * s_br_lpf
                 f_body = [(1.0 - a_lpf) * prev_fb[i] + a_lpf * f_body[i] for i in range(3)]
-                slew_rate = self.WRENCH_FORCE_SLEW_ACCEL + (
-                    self.WRENCH_FORCE_SLEW_BRAKE - self.WRENCH_FORCE_SLEW_ACCEL) * s_br_lpf
+                slew_base = self.WRENCH_FORCE_SLEW_ACCEL + self.WRENCH_FAR_SLEW_BOOST * far_boost
+                slew_rate = slew_base + (self.WRENCH_FORCE_SLEW_BRAKE - slew_base) * s_br_lpf
                 f_body = list(self._scale_force_for_fan_limit(
                     self._slew_limit_vec3(f_body, prev_fb, slew_rate * step_dt), t_body))
 
