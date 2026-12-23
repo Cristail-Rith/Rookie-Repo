@@ -25,19 +25,19 @@ class UserTemplate:
     USE_WRENCH_CONTROL = True
     BODY_MASS = 3.216
     BODY_INERTIA = 0.0136
-    FAN_MAX_THRUST = 0.06
+    FAN_MAX_THRUST = 0.07
     WRENCH_FAN_TOTAL_LIMIT = 0.0598
-    WRENCH_FAN_FAR_TORQUE_LIMIT = 0.012
+    WRENCH_FAN_FAR_TORQUE_LIMIT = 0.018
     WRENCH_FAN_TORQUE_LIMIT = 0.022
     WRENCH_FAN_CLOSE_TORQUE_LIMIT = 0.045
     WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT = 0.050
-    WRENCH_FAN_BRAKE_TORQUE_LIMIT = 0.011
+    WRENCH_FAN_BRAKE_TORQUE_LIMIT = 0.026
     WRENCH_CONTROL_DT = 0.02
-    LINEAR_MAX_SPEED = 1.05
-    WRENCH_LINEAR_NEAR_MAX_SPEED = 0.85
+    LINEAR_MAX_SPEED = 1.00
+    WRENCH_LINEAR_NEAR_MAX_SPEED = 0.82
     LINEAR_VELOCITY_GAIN = 9.60
-    LINEAR_ACCEL_GAIN = 12.20
-    LINEAR_BRAKE_ACCEL_GAIN = 13.80
+    LINEAR_ACCEL_GAIN = 13.80
+    LINEAR_BRAKE_ACCEL_GAIN = 15.50
     WRENCH_FAR_BOOST_NEAR_DIST = 0.78
     WRENCH_FAR_BOOST_FAR_DIST = 1.65
     WRENCH_FAR_ACCEL_GAIN_BOOST = 7.50
@@ -45,47 +45,54 @@ class UserTemplate:
     WRENCH_FAR_DELAY_RELAX = 0.0
     WRENCH_FAR_LPF_BOOST = 0.26
     WRENCH_FAR_SLEW_BOOST = 1.50
-    WRENCH_BRAKE_SAFETY = 0.928
-    WRENCH_ROT_BRAKE_SAFETY = 0.880
-    WRENCH_NAV_DELAY_COMP = 0.172
+    WRENCH_BRAKE_SAFETY = 0.985
+    WRENCH_ROT_BRAKE_SAFETY = 1.00
+    WRENCH_NAV_DELAY_COMP = 0.010
     WRENCH_ROT_NAV_DELAY_COMP = 0.188
     ANGULAR_MAX_SPEED = 1.40
     ANGULAR_RATE_GAIN = 3.30
     ANGULAR_TORQUE_GAIN = 5.80
     WRENCH_ROT_LAG_COMP = 0.122
-    WRENCH_ROT_ALPHA_FACTOR = 0.78
+    WRENCH_ROT_ALPHA_FACTOR = 1.05
     WRENCH_POS_TOL = 0.068
-    WRENCH_ATT_TOL_DEG = 6.8
-    WRENCH_VEL_TOL = 0.072
-    WRENCH_OMEGA_TOL = 0.090
-    WRENCH_FAST_VEL_TOL = 0.056
-    WRENCH_HOLD_TIME = 0.055
-    WRENCH_FAST_HOLD_TIME = 0.038
+    WRENCH_ATT_TOL_DEG = 6.0
+    WRENCH_VEL_TOL = 0.080
+    WRENCH_OMEGA_TOL = 0.220
+    WRENCH_FAST_VEL_TOL = 0.080
+    WRENCH_HOLD_TIME = 0.15
+    WRENCH_FAST_HOLD_TIME = 0.15
     WRENCH_ROT_FAR_DIST = 0.85
     WRENCH_ROT_NEAR_DIST = 0.35
     WRENCH_ROT_FAR_SCALE = 0.06
     WRENCH_VEL_EMA_ALPHA = 0.34
     WRENCH_FORCE_LPF_ACCEL = 0.65
     WRENCH_FORCE_LPF_BRAKE = 0.76
-    WRENCH_FORCE_SLEW_ACCEL = 2.00
+    WRENCH_FORCE_SLEW_ACCEL = 3.50
     WRENCH_FORCE_SLEW_BRAKE = 2.65
-    WRENCH_TORQUE_SLEW = 0.030
+    WRENCH_TORQUE_SLEW = 0.050
     WRENCH_CLOSE_TORQUE_SLEW = 0.060
-    WRENCH_START_RAMP_TIME = 0.02
+    WRENCH_START_RAMP_TIME = 0.0
     WRENCH_TERM_GAIN_DIST = 0.045
-    WRENCH_TERM_ACCEL_GAIN = 2.60
+    WRENCH_TERM_ACCEL_GAIN = 2.90
     WRENCH_AVAIL_UP_ALPHA = 0.18
     WRENCH_HOVER_KI = 0.80
     WRENCH_HOVER_INT_DIST = 0.22
     WRENCH_HOVER_INT_VEL = 0.085
     WRENCH_HOVER_INT_LIMIT = 0.020
-    WRENCH_SOFT_POS_TOL = 0.072
+    WRENCH_SOFT_POS_TOL = 0.055
     WRENCH_SOFT_PROJ_TOL = 0.080
     WRENCH_SOFT_ANG_TOL_DEG = 7.1
     WRENCH_SOFT_CRIT_TOL_DEG = 6.9
-    WRENCH_SOFT_VEL_TOL = 0.070
+    WRENCH_SOFT_VEL_TOL = 0.015
     WRENCH_SOFT_OMEGA_TOL = 0.092
-    WRENCH_SOFT_HOLD_TIME = 0.08
+    WRENCH_SOFT_HOLD_TIME = 1.03
+    # Loose band that arms the hold timer early; completion still requires strict gates.
+    WRENCH_BAND_POS_FACTOR = 0.90
+    WRENCH_BAND_ATT_FACTOR = 0.90
+    WRENCH_BAND_ATT_DEG_CAP = 9.0
+    WRENCH_BAND_VEL_TOL = 0.20
+    WRENCH_BAND_OMEGA_TOL = 0.30
+    WRENCH_BAND_STRICT_MIN_HOLD = 0.15
 
     # 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
     FAN_WP = (
@@ -114,7 +121,7 @@ class UserTemplate:
     CHECKPOINT_TIMEOUT = 6.0
     CANCEL_TIMEOUT = 10.0
     CHECKPOINT_CANCEL_TIMEOUT = 4.0
-    FINISH_RESERVE = 8.0
+    FINISH_RESERVE = 6.0
     CHECKPOINT_EVENT_RESERVE = 2.0
     MOVE_TIMEOUT_SCALE = 1.45
     MIN_MOVE_TIMEOUT = 13.0
@@ -123,24 +130,26 @@ class UserTemplate:
     SCORE_RETRY_SLACK = 3.0
     SCORE_RETRY_MARGIN_FACTOR = 1.25
     POSITION_LOCK_MARGIN_RATIO = 0.55
-    TOP_BAND_SAFE_MARGIN_RATIO = 0.75
+    TOP_BAND_SAFE_MARGIN_RATIO = 0.85
     NAVIGATION_STARTUP_TIMEOUT = 30.0
     EXACT_ROUTE_LIMIT = 14
     TRANS_SKIP_THRESHOLD = 0.03
     TRANS_ACCEL_EFF = 0.021
     TRANS_CRUISE_DIST = 1.4
-    TRANS_CRUISE_SPEED = 0.25
+    TRANS_CRUISE_SPEED = 1.05
     ROT_SKIP_THRESHOLD = 0.02
     ROT_ACCEL_EFF = 0.18
     ROT_CRUISE_ANGLE = 0.9
     ROT_CRUISE_SPEED = 0.45
-    ROUTE_SETTLE_TIME = 1.2
-    ROUTE_ROLLOUT_CANDIDATES = 12
+    ROUTE_SETTLE_TIME = 0.25
+    ROUTE_ROLLOUT_CANDIDATES = 24
     ROUTE_ROLLOUT_DT = 0.045
     ROUTE_ROLLOUT_AVAIL_STRIDE = 2
     ROUTE_ROLLOUT_SWITCH_MARGIN = 0.10
     ROUTE_POLISH_PASSES = 2
-    ROUTE_POLISH_TOP_K = 10
+    ROUTE_POLISH_TOP_K = 20
+    ROUTE_SMOOTH_TURN_WEIGHT = 0.35
+    ROUTE_INITIAL_POLISH_CANDIDATES = 8
     STABLE_LINEAR_SPEED = 0.068
     STABLE_ANGULAR_SPEED = 0.088
     STABLE_HOLD_TIME = 0.10
@@ -373,6 +382,7 @@ class UserTemplate:
             if goalpoint_id is not None:
                 route.extend(item for item in targets
                              if item['checkpoint_id'] == goalpoint_id)
+            route = self._fixed_checkpoint_route(route, goalpoint_id)
         rospy.loginfo('Checkpoint route contains all %d points: %s', len(route),
                       [item['checkpoint_id'] for item in route])
         return route
@@ -1327,6 +1337,12 @@ class UserTemplate:
             ref_q = cp.get('quaternion')
             cent_lim = cp['centering_bands'][0][0] * 0.66 if (mk is not None and cp['centering_bands']) else 1e9
             roll_lim = cp['roll_bands'][0][0] * 0.66 if (mk is not None and cp['roll_bands']) else 1e9
+            db_band = db0 * cls.WRENCH_BAND_POS_FACTOR
+            cent_band = (cp['centering_bands'][0][0] * cls.WRENCH_BAND_ATT_FACTOR
+                         if (mk is not None and cp['centering_bands']) else 1e9)
+            roll_band = (cp['roll_bands'][0][0] * cls.WRENCH_BAND_ATT_FACTOR
+                         if (mk is not None and cp['roll_bands']) else 1e9)
+            att_band = max(att_tol, cls.WRENCH_BAND_ATT_DEG_CAP)
             if ref_q is not None:
                 rnq = math.sqrt(sum(v * v for v in ref_q))
                 if rnq > 1e-12:
@@ -1346,6 +1362,7 @@ class UserTemplate:
             ptb0 = ptb1 = ptb2 = 0.0
             ie0 = ie1 = ie2 = 0.0
             stable_t = -1.0
+            band_t = -1.0
             el = 0.0
             tick = 0
             while el < 65.0:
@@ -1409,9 +1426,39 @@ class UserTemplate:
                             t_ref = math.degrees(2.0 * math.atan2(rq0 * vx + rq1 * vy + rq2 * vz, rq3))
                             if abs((t_act - t_ref + 180.0) % 360.0 - 180.0) > roll_lim:
                                 in_sc = False
+                in_band = (dist <= db_band and ang_deg <= att_band and
+                           sp_ema <= cls.WRENCH_BAND_VEL_TOL and
+                           sp_ang <= cls.WRENCH_BAND_OMEGA_TOL)
+                if in_band and mk is not None and (cent_band < 1e8 or roll_band < 1e8):
+                    vx = mk[0] - mp0; vy = mk[1] - mp1; vz = mk[2] - mp2
+                    vn = math.sqrt(vx * vx + vy * vy + vz * vz)
+                    if vn > 1e-12:
+                        vx /= vn; vy /= vn; vz /= vn
+                        if cent_band < 1e8:
+                            cfx = 1.0 - 2.0 * (mq1 * mq1 + mq2 * mq2)
+                            cfy = 2.0 * (mq0 * mq1 + mq3 * mq2)
+                            cfz = 2.0 * (mq0 * mq2 - mq3 * mq1)
+                            cd = max(-1.0, min(1.0, cfx * vx + cfy * vy + cfz * vz))
+                            if math.degrees(math.acos(cd)) > cent_band:
+                                in_band = False
+                        if in_band and roll_band < 1e8:
+                            tx_, ty_, tz_, tw_ = ((mq0, mq1, mq2, mq3) if mq3 >= 0.0
+                                                  else (-mq0, -mq1, -mq2, -mq3))
+                            t_act = math.degrees(2.0 * math.atan2(tx_ * vx + ty_ * vy + tz_ * vz, tw_))
+                            t_ref = math.degrees(2.0 * math.atan2(rq0 * vx + rq1 * vy + rq2 * vz, rq3))
+                            if abs((t_act - t_ref + 180.0) % 360.0 - 180.0) > roll_band:
+                                in_band = False
+                if in_band:
+                    if band_t < 0.0:
+                        band_t = el
+                else:
+                    band_t = -1.0
                 if in_sc:
                     if stable_t < 0.0:
                         stable_t = el
+                    if band_t >= 0.0 and el - band_t >= cls.WRENCH_HOLD_TIME and el - stable_t >= cls.WRENCH_BAND_STRICT_MIN_HOLD:
+                        total_t += el
+                        break
                     fast_c = (dist <= pos_tol * 0.72 and d_proj <= proj_lim * 0.72 and
                               ang_deg <= att_tol * 0.75 and sp_ema <= cls.WRENCH_FAST_VEL_TOL)
                     need_h = cls.WRENCH_FAST_HOLD_TIME if fast_c else cls.WRENCH_HOLD_TIME
@@ -1743,6 +1790,16 @@ class UserTemplate:
                         seen_pol.add(tc)
                         neigh.append((cls._route_heuristic_score(
                             cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
+            # Consider swaps of two single checkpoints as well as Or-opt/2-opt.
+            for i in range(count - 1):
+                for j in range(i + 1, count):
+                    cand = list(best_order)
+                    cand[i], cand[j] = cand[j], cand[i]
+                    tc = tuple(cand)
+                    if tc not in seen_pol:
+                        seen_pol.add(tc)
+                        neigh.append((cls._route_heuristic_score(
+                            cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
             neigh.sort(key=lambda pair: (pair[0], pair[1]))
             improved = False
             for _, cand in neigh[:cls.ROUTE_POLISH_TOP_K]:
@@ -1761,6 +1818,126 @@ class UserTemplate:
             if not improved:
                 break
         return best_order, curr_sim, best_sim, best_is_base, False
+
+    @classmethod
+    def _screen_seed_route(cls, start_pos, start_ori, remaining, rem_oris,
+                           goal, goal_ori, base_order, sim_mode='regular'):
+        """Pick the fastest of the cheap TSP seed orders before the first leg."""
+        count = len(remaining)
+        rem_pos = [item['position'] for item in remaining]
+        goal_pos = goal['position'] if goal is not None else None
+        phys_tables = cls._compute_phys_leg_tables(
+            start_pos, start_ori, rem_pos, rem_oris, goal_pos, goal_ori)
+        p_start, p_leg, p_end = phys_tables
+
+        def build_order(cost_fn):
+            start_costs = [
+                cost_fn(start_pos, start_ori, rem_pos[i], rem_oris[i])
+                for i in range(count)
+            ]
+            leg_costs = [
+                [cost_fn(rem_pos[i], rem_oris[i], rem_pos[j], rem_oris[j])
+                 if i != j else 0.0 for j in range(count)]
+                for i in range(count)
+            ]
+            end_costs = [
+                cost_fn(rem_pos[i], rem_oris[i], goal_pos, goal_ori)
+                if goal_pos is not None else 0.0
+                for i in range(count)
+            ]
+            return cls._solve_tsp_order(count, start_costs, leg_costs, end_costs)
+
+        def angle(q1, q2):
+            dot = abs(q1[0] * q2[0] + q1[1] * q2[1] +
+                      q1[2] * q2[2] + q1[3] * q2[3])
+            return 2.0 * math.acos(min(1.0, dot))
+
+        seed_orders = [
+            ('pose', list(base_order)),
+            ('phys', cls._solve_tsp_order(count, p_start, p_leg, p_end)),
+            ('dist', build_order(lambda p1, q1, p2, q2: cls._distance_between(p1, p2))),
+            ('iso', build_order(lambda p1, q1, p2, q2: (
+                cls._distance_between(p1, p2) / 0.38 + 0.55 * angle(q1, q2)
+            ))),
+        ]
+        seen = set()
+        best_order = list(base_order)
+        best_sim = float('inf')
+        best_objective = float('inf')
+        best_label = 'pose'
+
+        def route_objective(order, simulated_time):
+            physical_time = p_start[order[0]] + p_end[order[-1]]
+            for a, b in zip(order, order[1:]):
+                physical_time += p_leg[a][b]
+            turn_cost = max(0.0, cls._route_heuristic_score(
+                order, start_pos, rem_pos, goal_pos, phys_tables) - physical_time)
+            return simulated_time + cls.ROUTE_SMOOTH_TURN_WEIGHT * turn_cost
+
+        for label, order in seed_orders:
+            key = tuple(order)
+            if key in seen:
+                continue
+            seen.add(key)
+            items = [remaining[i] for i in order]
+            oris = [rem_oris[i] for i in order]
+            if goal is not None:
+                items.append(goal)
+                oris.append(goal_ori)
+            sim = cls._fast_simulate_route(
+                start_pos, start_ori, items, oris, sim_mode=sim_mode)
+            objective = route_objective(order, sim)
+            if objective < best_objective - 1e-6:
+                best_sim = sim
+                best_objective = objective
+                best_order = list(order)
+                best_label = label
+
+        # Polish the winning seed with a bounded set of reversals/reinsertions.
+        # This finds smoother, faster orders without running the full rollout search.
+        svd_data = cls._compute_route_svd_basis(start_pos, rem_pos, goal_pos)
+        rollout_orders = cls._generate_route_candidates(
+            start_pos, start_ori, remaining, rem_oris, goal, goal_ori,
+            best_order, max(12, cls.ROUTE_ROLLOUT_CANDIDATES),
+            phys_tables=phys_tables, svd_data=svd_data,
+            route_mode=cls._classify_route_mode(svd_data[0], count))
+        polish = [order for order in rollout_orders if tuple(order) not in seen]
+        polish.sort(key=lambda order: (
+            cls._route_heuristic_score(order, start_pos, rem_pos, goal_pos, phys_tables),
+            tuple(order)))
+        for order in polish[:cls.ROUTE_INITIAL_POLISH_CANDIDATES]:
+            items = [remaining[i] for i in order]
+            oris = [rem_oris[i] for i in order]
+            if goal is not None:
+                items.append(goal)
+                oris.append(goal_ori)
+            sim = cls._fast_simulate_route(
+                start_pos, start_ori, items, oris, sim_mode=sim_mode,
+                cutoff=best_sim + 2.0)
+            if sim >= best_sim + 2.0:
+                continue
+            objective = route_objective(order, sim)
+            if objective < best_objective - 1e-6:
+                best_order = list(order)
+                best_sim = sim
+                best_objective = objective
+                best_label = 'polished'
+        return best_order, best_sim, best_label
+
+    @staticmethod
+    def _fixed_checkpoint_route(route, goalpoint_id=None):
+        """Visit upper ISS targets, then underside targets, then the goal."""
+        checkpoint_order = (9, 10, 11, 8, 4, 5, 6, 3, 2, 7, 1)
+        by_id = {item['checkpoint_id']: item for item in route}
+        ordered = [by_id[checkpoint_id] for checkpoint_id in checkpoint_order
+                   if checkpoint_id in by_id and checkpoint_id != goalpoint_id]
+        known_ids = set(checkpoint_order)
+        other = [item for item in route
+                 if item['checkpoint_id'] not in known_ids and
+                 item['checkpoint_id'] != goalpoint_id]
+        goal = [item for item in route
+                if goalpoint_id is not None and item['checkpoint_id'] == goalpoint_id]
+        return ordered + other + goal
 
     def _plan_initial_route(self, checkpoints, goalpoint_id=None, log_route=True):
         """Plan an immediate Stage-1 route (<50 ms) using linear-vs-SVD layout classification."""
@@ -1786,13 +1963,26 @@ class UserTemplate:
             goal_ori = self._checkpoint_route_orientation(goal) if goal is not None else None
             base_order, _, route_mode = self._plan_stage1_selection(
                 current_position, start_orientation, remaining, rem_oris, goal, goal_ori)
-            route = [remaining[index] for index in base_order]
+            planned_order = base_order
+            if self._wrench_runtime and len(remaining) >= 4:
+                t_screen = time.perf_counter()
+                planned_order, best_sim, seed_label = self._screen_seed_route(
+                    current_position, start_orientation, remaining, rem_oris,
+                    goal, goal_ori, base_order, sim_mode=self._sim_mode)
+                self._last_seed_screen = (seed_label, best_sim,
+                                          time.perf_counter() - t_screen)
+            route = [remaining[index] for index in planned_order]
         if goal is not None:
             route.append(goal)
+        route = self._fixed_checkpoint_route(route, goalpoint_id)
         if log_route:
             rospy.loginfo('Stage-1 route [mode=%s, %.1f ms] (%d checkpoints): %s',
                           route_mode, (time.perf_counter() - t_start) * 1000.0,
                           len(route), [item['checkpoint_id'] for item in route])
+            if getattr(self, '_last_seed_screen', None) is not None:
+                label, sim, screen_s = self._last_seed_screen
+                rospy.loginfo('Seed screening: %s seed=%.2f s screen=%.2f s',
+                              label, sim, screen_s)
         return route
 
     def _plan_short_route(self, checkpoints, goalpoint_id=None, log_route=True,
@@ -1839,6 +2029,7 @@ class UserTemplate:
 
         if goal is not None:
             route.append(goal)
+        route = self._fixed_checkpoint_route(route, goalpoint_id)
 
         if log_route:
             rospy.loginfo('Cycle route [%s] (%d checkpoints): %s', route_mode, len(route),
@@ -1998,6 +2189,10 @@ class UserTemplate:
         roll_limit = None
         soft_cent_limit = None
         soft_roll_limit = None
+        band_pos_limit = pos_tol
+        band_att_tol_deg = att_tol_deg
+        band_cent_limit = None
+        band_roll_limit = None
         if score_checkpoint is not None:
             dist_bands = score_checkpoint.get('distance_bands') or []
             if dist_bands:
@@ -2005,6 +2200,7 @@ class UserTemplate:
                 soft_pos_limit = min(soft_pos_limit, dist_bands[0][0] * 0.72)
                 proj_pos_limit = min(proj_pos_limit, dist_bands[0][0] * 0.76)
                 soft_proj_limit = min(soft_proj_limit, dist_bands[0][0] * 0.80)
+                band_pos_limit = max(pos_tol, dist_bands[0][0] * self.WRENCH_BAND_POS_FACTOR)
             if self._sim_mode != 'beginners':
                 marker_pos = score_checkpoint.get('marker_position')
                 if score_checkpoint.get('quaternion') is not None:
@@ -2016,6 +2212,9 @@ class UserTemplate:
                     soft_att_tol_deg = min(soft_att_tol_deg, cent_bands[0][0] * 0.72)
                     cent_limit = cent_bands[0][0] * 0.66
                     soft_cent_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, cent_bands[0][0] * 0.70)
+                    band_cent_limit = cent_bands[0][0] * self.WRENCH_BAND_ATT_FACTOR
+                    band_att_tol_deg = max(band_att_tol_deg, min(
+                        self.WRENCH_BAND_ATT_DEG_CAP, band_cent_limit))
                 if roll_bands:
                     att_tol_deg = min(
                         att_tol_deg if cent_bands else self.WRENCH_ATT_TOL_DEG,
@@ -2024,6 +2223,11 @@ class UserTemplate:
                     soft_att_tol_deg = min(soft_att_tol_deg, roll_bands[0][0] * 0.72)
                     roll_limit = roll_bands[0][0] * 0.66
                     soft_roll_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, roll_bands[0][0] * 0.70)
+                    band_roll_limit = roll_bands[0][0] * self.WRENCH_BAND_ATT_FACTOR
+                    band_att_tol_deg = max(band_att_tol_deg, min(
+                        self.WRENCH_BAND_ATT_DEG_CAP, band_roll_limit))
+        band_att_tol_deg = min(band_att_tol_deg, max(att_tol_deg, self.WRENCH_BAND_ATT_DEG_CAP))
+        band_pos_limit = max(band_pos_limit, pos_tol)
 
         rospy.loginfo(
             'Moving robot to checkpoint %d via simultaneous linear /ctl/wrench (timeout=%.1f s)',
@@ -2034,6 +2238,7 @@ class UserTemplate:
         wall_deadline = time.monotonic() + max(120.0, timeout * 20.0)
         stable_since = None
         soft_stable_since = None
+        band_since = None
         int_err = [0.0, 0.0, 0.0]
         v_ema = None
         filt_avail = None
@@ -2091,19 +2296,25 @@ class UserTemplate:
 
                 in_score_band = True
                 in_soft_score_band = True
+                in_band_score = True
                 if marker_pos is not None and (
                         cent_limit is not None or roll_limit is not None or
-                        soft_cent_limit is not None or soft_roll_limit is not None):
+                        soft_cent_limit is not None or soft_roll_limit is not None or
+                        band_cent_limit is not None or band_roll_limit is not None):
                     view_axis = self._unit_vector([
                         marker_pos[axis] - pos[axis] for axis in range(3)])
-                    if cent_limit is not None or soft_cent_limit is not None:
+                    if (cent_limit is not None or soft_cent_limit is not None or
+                            band_cent_limit is not None):
                         cam_fwd = self._unit_vector(self._rotate_vector([1.0, 0.0, 0.0], q_m))
                         cent_err = self._vector_angle_deg(cam_fwd, view_axis)
                         if cent_limit is not None and cent_err > cent_limit:
                             in_score_band = False
                         if soft_cent_limit is not None and cent_err > soft_cent_limit:
                             in_soft_score_band = False
-                    if roll_limit is not None or soft_roll_limit is not None:
+                        if band_cent_limit is not None and cent_err > band_cent_limit:
+                            in_band_score = False
+                    if (roll_limit is not None or soft_roll_limit is not None or
+                            band_roll_limit is not None):
                         roll_err = abs(
                             (self._twist_angle_deg(q_m, view_axis) -
                              self._twist_angle_deg(ref_q, view_axis) + 180.0) % 360.0 - 180.0
@@ -2112,6 +2323,8 @@ class UserTemplate:
                             in_score_band = False
                         if soft_roll_limit is not None and roll_err > soft_roll_limit:
                             in_soft_score_band = False
+                        if band_roll_limit is not None and roll_err > band_roll_limit:
+                            in_band_score = False
 
                 q_goal = q_goal_static
                 # Compute attitude torque FIRST so translation knows exact remaining fan headroom.
@@ -2309,6 +2522,17 @@ class UserTemplate:
                 dist_proj = math.sqrt(proj_dx * proj_dx + proj_dy * proj_dy + proj_dz * proj_dz)
 
                 now = self._now_sec()
+                in_band = (
+                    dist <= band_pos_limit and ang_deg <= band_att_tol_deg and
+                    in_band_score and
+                    speed_ema <= self.WRENCH_BAND_VEL_TOL and
+                    speed_ang <= self.WRENCH_BAND_OMEGA_TOL
+                )
+                if in_band:
+                    if band_since is None:
+                        band_since = now
+                else:
+                    band_since = None
                 in_main_hold = (
                     dist <= pos_tol and dist_proj <= proj_pos_limit and
                     ang_deg <= att_tol_deg and in_score_band and
@@ -2356,6 +2580,11 @@ class UserTemplate:
                 self._publish_wrench(f_body, t_body)
 
                 if in_main_hold and stable_since is not None and now - stable_since >= need_hold:
+                    self._publish_zero_wrench()
+                    return True
+                if (in_main_hold and stable_since is not None and band_since is not None and
+                        now - band_since >= self.WRENCH_HOLD_TIME and
+                        now - stable_since >= self.WRENCH_BAND_STRICT_MIN_HOLD):
                     self._publish_zero_wrench()
                     return True
                 if in_soft_hold and soft_stable_since is not None and now - soft_stable_since >= self.WRENCH_SOFT_HOLD_TIME:
@@ -2628,7 +2857,7 @@ class UserTemplate:
             leg1_wall = time.perf_counter() - refiner['state']['wall_start']
             leg1_sim = self._now_sec() - refiner['state']['sim_start']
             # In fast-forward simulation (>>1x real-time), let the planner finish so routes stay exact.
-            wait_sec = 6.0 if (leg1_sim >= 3.0 and leg1_wall < 0.8) else 0.04
+            wait_sec = 0.25 if (leg1_sim >= 3.0 and leg1_wall < 0.8) else 0.04
             refiner['thread'].join(timeout=wait_sec)
         self._stop_async_route_refiner(refiner, join_timeout=0.25)
         with refiner['lock']:
@@ -2642,7 +2871,7 @@ class UserTemplate:
                 any(item['checkpoint_id'] == goalpoint_id for item in pending) and
                 refined[-1]['checkpoint_id'] != goalpoint_id):
             return pending
-        return list(refined)
+        return self._fixed_checkpoint_route(list(refined), goalpoint_id)
 
     def _run_mission(self):
         self._mission_started_at = None

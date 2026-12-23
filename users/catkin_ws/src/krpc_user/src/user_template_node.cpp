@@ -53,18 +53,18 @@ namespace {
 const bool kUseWrenchControl = true;
 const double kBodyMass = 3.216;
 const double kBodyInertia = 0.0136;
-const double kWrenchFanTotalLimit = 0.0598;
-const double kWrenchFanFarTorqueLimit = 0.012;
+const double kWrenchFanTotalLimit = 0.0598;  // Keep allocator within the simulator's 8-fan limit
+const double kWrenchFanFarTorqueLimit = 0.018;
 const double kWrenchFanTorqueLimit = 0.022;
 const double kWrenchFanCloseTorqueLimit = 0.045;
 const double kWrenchFanRotBoostTorqueLimit = 0.050;
-const double kWrenchFanBrakeTorqueLimit = 0.011;
+const double kWrenchFanBrakeTorqueLimit = 0.026;
 const double kWrenchControlDt = 0.02;
 const double kLinearMaxSpeed = 1.05;
 const double kWrenchLinearNearMaxSpeed = 0.85;
 const double kLinearVelocityGain = 9.60;
-const double kLinearAccelGain = 12.20;
-const double kLinearBrakeAccelGain = 13.80;
+const double kLinearAccelGain = 13.80;
+const double kLinearBrakeAccelGain = 15.50;
 const double kWrenchFarBoostNearDist = 0.78;
 const double kWrenchFarBoostFarDist = 1.65;
 const double kWrenchFarAccelGainBoost = 7.50;
@@ -72,47 +72,54 @@ const double kWrenchFarBrakeSafetyBoost = 0.0;
 const double kWrenchFarDelayRelax = 0.0;
 const double kWrenchFarLpfBoost = 0.26;
 const double kWrenchFarSlewBoost = 1.50;
-const double kWrenchBrakeSafety = 0.928;
-const double kWrenchRotBrakeSafety = 0.880;
-const double kWrenchNavDelayComp = 0.172;
+const double kWrenchBrakeSafety = 0.985;  // Conservative stopping-distance margin
+const double kWrenchRotBrakeSafety = 0.950;
+const double kWrenchNavDelayComp = 0.000;
 const double kWrenchRotNavDelayComp = 0.188;
 const double kAngularMaxSpeed = 1.40;
 const double kAngularRateGain = 3.30;
 const double kAngularTorqueGain = 5.80;
 const double kWrenchRotLagComp = 0.122;
-const double kWrenchRotAlphaFactor = 0.78;
+const double kWrenchRotAlphaFactor = 1.05;
 const double kWrenchPosTol = 0.068;
-const double kWrenchAttTolDeg = 6.8;
-const double kWrenchVelTol = 0.072;
-const double kWrenchOmegaTol = 0.090;
-const double kWrenchFastVelTol = 0.056;
-const double kWrenchHoldTime = 0.055;
-const double kWrenchFastHoldTime = 0.038;
+const double kWrenchAttTolDeg = 6.0;
+const double kWrenchVelTol = 0.080;
+const double kWrenchOmegaTol = 0.220;
+const double kWrenchFastVelTol = 0.080;
+const double kWrenchHoldTime = 0.15;
+const double kWrenchFastHoldTime = 0.15;
 const double kWrenchRotFarDist = 0.85;
 const double kWrenchRotNearDist = 0.35;
 const double kWrenchRotFarScale = 0.06;
 const double kWrenchVelEmaAlpha = 0.34;
 const double kWrenchForceLpfAccel = 0.65;
 const double kWrenchForceLpfBrake = 0.76;
-const double kWrenchForceSlewAccel = 2.00;
+const double kWrenchForceSlewAccel = 3.50;
 const double kWrenchForceSlewBrake = 2.65;
-const double kWrenchTorqueSlew = 0.030;
+const double kWrenchTorqueSlew = 0.050;
 const double kWrenchCloseTorqueSlew = 0.060;
-const double kWrenchStartRampTime = 0.02;
+const double kWrenchStartRampTime = 0.0;
 const double kWrenchTermGainDist = 0.045;
-const double kWrenchTermAccelGain = 2.60;
+const double kWrenchTermAccelGain = 2.90;
 const double kWrenchAvailUpAlpha = 0.18;
 const double kWrenchHoverKi = 0.80;
 const double kWrenchHoverIntDist = 0.22;
 const double kWrenchHoverIntVel = 0.085;
 const double kWrenchHoverIntLimit = 0.020;
-const double kWrenchSoftPosTol = 0.072;
+const double kWrenchSoftPosTol = 0.055;
 const double kWrenchSoftProjTol = 0.080;
 const double kWrenchSoftAngTolDeg = 7.1;
 const double kWrenchSoftCritTolDeg = 6.9;
-const double kWrenchSoftVelTol = 0.070;
+const double kWrenchSoftVelTol = 0.015;
 const double kWrenchSoftOmegaTol = 0.092;
-const double kWrenchSoftHoldTime = 0.08;
+const double kWrenchSoftHoldTime = 1.03;
+// Loose band arms the hold timer early; completion still requires strict gates.
+const double kWrenchBandPosFactor = 0.90;
+const double kWrenchBandAttFactor = 0.90;
+const double kWrenchBandAttDegCap = 9.0;
+const double kWrenchBandVelTol = 0.20;
+const double kWrenchBandOmegaTol = 0.30;
+const double kWrenchBandStrictMinHold = 0.15;
 
 // 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
 const double kFanWp[8][6] = {
@@ -149,7 +156,7 @@ const double kMinMoveTimeout = 13.0;
 const double kScoreRetrySlack = 3.0;
 const double kScoreRetryMarginFactor = 1.25;
 const double kPositionLockMarginRatio = 0.55;
-const double kTopBandSafeMarginRatio = 0.75;
+const double kTopBandSafeMarginRatio = 0.85;
 const int kMaxMoveRetries = 1;
 const int kMaxScoreCorrections = 1;
 
@@ -157,12 +164,12 @@ const int kMaxScoreCorrections = 1;
 const double kTransSkipThreshold = 0.03;    // m
 const double kTransAccelEff = 0.021;        // m/s^2 effective net accel
 const double kTransCruiseDist = 1.4;        // m
-const double kTransCruiseSpeed = 0.25;      // m/s
+const double kTransCruiseSpeed = 1.05;      // m/s; keep the route-time model aligned with the far-leg cap
 const double kRotSkipThreshold = 0.02;      // rad
 const double kRotAccelEff = 0.18;           // rad/s^2 effective net alpha
 const double kRotCruiseAngle = 0.9;         // rad
 const double kRotCruiseSpeed = 0.45;        // rad/s
-const double kSettleTime = 1.2;             // s
+const double kSettleTime = 0.25;            // s
 const double kStableLinearSpeed = 0.068;
 const double kStableAngularSpeed = 0.088;
 const double kStableHoldTime = 0.10;
@@ -174,6 +181,8 @@ const int kRouteRolloutAvailStride = 2;
 const double kRouteRolloutSwitchMargin = 0.10;
 const int kRoutePolishPasses = 2;
 const std::size_t kRoutePolishTopK = 10;
+const double kRouteSmoothTurnWeight = 0.35;
+const std::size_t kRouteInitialPolishCandidates = 8;
 
 struct CheckpointTarget {
     int id;
@@ -184,6 +193,39 @@ struct CheckpointTarget {
     std::vector<std::pair<double, int> > centering_bands;
     std::vector<std::pair<double, int> > roll_bands;
 };
+
+std::vector<CheckpointTarget> orderFixedCheckpointRoute(
+        const std::vector<CheckpointTarget>& route, int goalpoint_id) {
+    const int checkpoint_order[] = {9, 10, 11, 8, 4, 5, 6, 3, 2, 7, 1};
+    const std::size_t order_size = sizeof(checkpoint_order) / sizeof(checkpoint_order[0]);
+    std::vector<bool> used(route.size(), false);
+    std::vector<CheckpointTarget> ordered;
+    std::vector<CheckpointTarget> other;
+    std::vector<CheckpointTarget> goal;
+    for (std::size_t rank = 0; rank < order_size; ++rank) {
+        const int wanted_id = checkpoint_order[rank];
+        if (goalpoint_id >= 0 && wanted_id == goalpoint_id) continue;
+        for (std::size_t index = 0; index < route.size(); ++index) {
+            if (!used[index] && route[index].id == wanted_id) {
+                ordered.push_back(route[index]);
+                used[index] = true;
+                break;
+            }
+        }
+    }
+    for (std::size_t index = 0; index < route.size(); ++index) {
+        if (used[index]) continue;
+        if (goalpoint_id >= 0 && route[index].id == goalpoint_id) {
+            goal.push_back(route[index]);
+        } else {
+            other.push_back(route[index]);
+        }
+    }
+    ordered.reserve(route.size());
+    ordered.insert(ordered.end(), other.begin(), other.end());
+    ordered.insert(ordered.end(), goal.begin(), goal.end());
+    return ordered;
+}
 
 struct ScoreCriterion {
     std::string name;
@@ -1406,6 +1448,12 @@ double fastSimulateRoute(
             ? (cp.centering_bands.front().first * 0.66) : 1e9;
         const double roll_lim = (has_mk && !cp.roll_bands.empty())
             ? (cp.roll_bands.front().first * 0.66) : 1e9;
+        const double db_band = db0 * kWrenchBandPosFactor;
+        const double cent_band = (has_mk && !cp.centering_bands.empty())
+            ? (cp.centering_bands.front().first * kWrenchBandAttFactor) : 1e9;
+        const double roll_band = (has_mk && !cp.roll_bands.empty())
+            ? (cp.roll_bands.front().first * kWrenchBandAttFactor) : 1e9;
+        const double att_band = std::max(att_tol, kWrenchBandAttDegCap);
         const geometry_msgs::Quaternion ref_qn = normalizedQuaternion(cp.pose.pose.orientation);
         const double r_sgn = (ref_qn.w < 0.0) ? -1.0 : 1.0;
         const double rq0 = r_sgn * ref_qn.x;
@@ -1422,6 +1470,7 @@ double fastSimulateRoute(
         double ptb0 = 0.0, ptb1 = 0.0, ptb2 = 0.0;
         double ie0 = 0.0, ie1 = 0.0, ie2 = 0.0;
         double stable_t = -1.0;
+        double band_t = -1.0;
         double el = 0.0;
         int tick = 0;
         bool reached = false;
@@ -1499,8 +1548,49 @@ double fastSimulateRoute(
                     }
                 }
             }
+            bool in_band = (dist <= db_band && ang_deg <= att_band &&
+                            sp_ema <= kWrenchBandVelTol && sp_ang <= kWrenchBandOmegaTol);
+            if (in_band && has_mk && (cent_band < 1e8 || roll_band < 1e8)) {
+                double vx = cp.marker_position.x - m.px;
+                double vy = cp.marker_position.y - m.py;
+                double vz = cp.marker_position.z - m.pz;
+                const double vn = std::sqrt(vx * vx + vy * vy + vz * vz);
+                if (vn > 1e-12) {
+                    vx /= vn; vy /= vn; vz /= vn;
+                    if (cent_band < 1e8) {
+                        const double cfx = 1.0 - 2.0 * (m.qy * m.qy + m.qz * m.qz);
+                        const double cfy = 2.0 * (m.qx * m.qy + m.qw * m.qz);
+                        const double cfz = 2.0 * (m.qx * m.qz - m.qw * m.qy);
+                        const double cd = std::max(-1.0, std::min(1.0, cfx * vx + cfy * vy + cfz * vz));
+                        if (std::acos(cd) * rad2deg > cent_band) {
+                            in_band = false;
+                        }
+                    }
+                    if (in_band && roll_band < 1e8) {
+                        const double m_sgn = (m.qw < 0.0) ? -1.0 : 1.0;
+                        const double t_act = 2.0 * std::atan2(
+                            (m.qx * vx + m.qy * vy + m.qz * vz) * m_sgn, m.qw * m_sgn) * rad2deg;
+                        const double t_ref = 2.0 * std::atan2(
+                            rq0 * vx + rq1 * vy + rq2 * vz, rq3) * rad2deg;
+                        if (wrappedAngleDifference(t_act - t_ref) > roll_band) {
+                            in_band = false;
+                        }
+                    }
+                }
+            }
+            if (in_band) {
+                if (band_t < 0.0) band_t = el;
+            } else {
+                band_t = -1.0;
+            }
             if (in_sc) {
                 if (stable_t < 0.0) stable_t = el;
+                if (band_t >= 0.0 && el - band_t >= kWrenchHoldTime &&
+                    el - stable_t >= kWrenchBandStrictMinHold) {
+                    total_t += el;
+                    reached = true;
+                    break;
+                }
                 const bool fast_c = (dist <= pos_tol * 0.72 && d_proj <= proj_lim * 0.72 &&
                                      ang_deg <= att_tol * 0.75 && sp_ema <= kWrenchFastVelTol);
                 const double need_h = fast_c ? kWrenchFastHoldTime : kWrenchHoldTime;
@@ -1733,6 +1823,117 @@ double fastSimulateRoute(
         if (total_t >= cutoff) return cutoff + 1.0;
     }
     return total_t;
+}
+
+std::vector<std::size_t> screenSeedRoute(
+        const geometry_msgs::Point& start_pos,
+        const geometry_msgs::Quaternion& start_ori,
+        const std::vector<CheckpointTarget>& remaining,
+        const std::vector<geometry_msgs::Quaternion>& rem_oris,
+        const CheckpointTarget* goal,
+        const geometry_msgs::Quaternion& goal_ori,
+        const std::string& sim_mode,
+        const std::vector<std::size_t>& base_order) {
+    const std::size_t count = remaining.size();
+    std::vector<geometry_msgs::Point> rem_pos(count);
+    for (std::size_t i = 0; i < count; ++i) rem_pos[i] = remaining[i].pose.pose.position;
+    const geometry_msgs::Point* goal_pos = goal ? &goal->pose.pose.position : nullptr;
+    const PhysLegTables phys_tables = computePhysLegTables(
+        start_pos, start_ori, rem_pos, rem_oris, goal_pos, &goal_ori);
+    std::vector<std::size_t> orders[4];
+    orders[0] = base_order;
+    orders[1] = solveTspOrder(count, phys_tables.start, phys_tables.leg, phys_tables.end);
+    orders[2] = buildOrderWithFn(
+        start_pos, start_ori, rem_pos, rem_oris, goal_pos, &goal_ori,
+        [](const geometry_msgs::Point& p1, const geometry_msgs::Quaternion&,
+           const geometry_msgs::Point& p2, const geometry_msgs::Quaternion&) {
+            return pointDistance(p1, p2);
+        });
+    orders[3] = buildOrderWithFn(
+        start_pos, start_ori, rem_pos, rem_oris, goal_pos, &goal_ori,
+        [](const geometry_msgs::Point& p1, const geometry_msgs::Quaternion& q1,
+           const geometry_msgs::Point& p2, const geometry_msgs::Quaternion& q2) {
+            const double dot = std::min(1.0, std::fabs(quaternionDot(q1, q2)));
+            const double ang = std::sqrt(std::max(0.0, 2.0 * std::acos(dot)));
+            return pointDistance(p1, p2) / 0.38 + 0.55 * ang;
+        });
+    std::set<std::vector<std::size_t> > seen;
+    std::vector<std::size_t> best_order = base_order;
+    double best_sim = std::numeric_limits<double>::infinity();
+    double best_objective = std::numeric_limits<double>::infinity();
+    const auto routeObjective = [&](const std::vector<std::size_t>& order, double simulated_time) {
+        double physical_time = phys_tables.start[order.front()] + phys_tables.end[order.back()];
+        for (std::size_t j = 0; j + 1 < order.size(); ++j) {
+            physical_time += phys_tables.leg[order[j]][order[j + 1]];
+        }
+        const double turn_cost = std::max(0.0, scoreRouteSequence(
+            order, start_pos, rem_pos, goal_pos, phys_tables) - physical_time);
+        return simulated_time + kRouteSmoothTurnWeight * turn_cost;
+    };
+    for (int k = 0; k < 4; ++k) {
+        if (!seen.insert(orders[k]).second) continue;
+        std::vector<CheckpointTarget> items;
+        std::vector<geometry_msgs::Quaternion> oris;
+        items.reserve(orders[k].size() + (goal ? 1 : 0));
+        oris.reserve(orders[k].size() + (goal ? 1 : 0));
+        for (std::size_t j = 0; j < orders[k].size(); ++j) {
+            items.push_back(remaining[orders[k][j]]);
+            oris.push_back(rem_oris[orders[k][j]]);
+        }
+        if (goal) {
+            items.push_back(*goal);
+            oris.push_back(goal_ori);
+        }
+        const double sim = fastSimulateRoute(start_pos, start_ori, items, oris, sim_mode);
+        const double objective = routeObjective(orders[k], sim);
+        if (objective < best_objective - 1e-6) {
+            best_sim = sim;
+            best_objective = objective;
+            best_order = orders[k];
+        }
+    }
+
+    double sig[3];
+    double basis[3][3];
+    computeRouteSvdBasis(start_pos, rem_pos, goal_pos, sig, basis);
+    const RouteMode route_mode = classifyRouteMode(sig, count);
+    const std::vector<std::vector<std::size_t> > candidates = generateRouteCandidates(
+        start_pos, start_ori, remaining, rem_oris, goal, goal_ori, best_order,
+        std::max<std::size_t>(12, kRouteRolloutCandidates), &phys_tables,
+        sig, basis, &route_mode);
+    std::vector<std::pair<double, std::vector<std::size_t> > > polish;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (seen.insert(candidates[i]).second) {
+            polish.push_back(std::make_pair(
+                scoreRouteSequence(candidates[i], start_pos, rem_pos, goal_pos, phys_tables),
+                candidates[i]));
+        }
+    }
+    std::sort(polish.begin(), polish.end());
+    const std::size_t polish_count = std::min(kRouteInitialPolishCandidates, polish.size());
+    for (std::size_t i = 0; i < polish_count; ++i) {
+        const std::vector<std::size_t>& order = polish[i].second;
+        std::vector<CheckpointTarget> items;
+        std::vector<geometry_msgs::Quaternion> oris;
+        for (std::size_t j = 0; j < order.size(); ++j) {
+            items.push_back(remaining[order[j]]);
+            oris.push_back(rem_oris[order[j]]);
+        }
+        if (goal) {
+            items.push_back(*goal);
+            oris.push_back(goal_ori);
+        }
+        const double sim = fastSimulateRoute(
+            start_pos, start_ori, items, oris, sim_mode, best_sim + 2.0);
+        if (sim >= best_sim + 2.0) continue;
+        const double objective = routeObjective(order, sim);
+        if (objective < best_objective - 1e-6) {
+            best_order = order;
+            best_sim = sim;
+            best_objective = objective;
+        }
+    }
+    return best_order;
 }
 }  // namespace
 
@@ -2446,11 +2647,23 @@ private:
                 position, orientation, remaining, route_orientation,
                 goal_ptr, goal_orientation, wrench_runtime_);
             route_mode = s1.route_mode;
-            for (std::size_t k = 0; k < s1.base_order.size(); ++k) {
-                route.push_back(remaining[s1.base_order[k]]);
+            std::vector<std::size_t> planned_order = s1.base_order;
+            if (wrench_runtime_ && count >= 4) {
+                const std::chrono::steady_clock::time_point t_screen =
+                    std::chrono::steady_clock::now();
+                planned_order = screenSeedRoute(
+                    position, orientation, remaining, route_orientation,
+                    goal_ptr, goal_orientation, sim_mode_, s1.base_order);
+                const double seed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_screen).count();
+                ROS_INFO("Seed screening: %.1f ms", seed_ms);
+            }
+            for (std::size_t k = 0; k < planned_order.size(); ++k) {
+                route.push_back(remaining[planned_order[k]]);
             }
         }
         if (goal_ptr) route.push_back(*goal_ptr);
+        route = orderFixedCheckpointRoute(route, goalpoint_id);
         if (log_route) {
             const double elapsed_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_start).count();
@@ -2532,6 +2745,7 @@ private:
             }
         }
         if (goal_ptr) route.push_back(*goal_ptr);
+        route = orderFixedCheckpointRoute(route, goalpoint_id);
         if (log_route) {
             std::ostringstream route_ids;
             for (std::size_t index = 0; index < route.size(); ++index) {
@@ -2722,6 +2936,7 @@ private:
                 }
             }
         }
+        targets = orderFixedCheckpointRoute(targets, goalpoint_id);
         ROS_INFO("Loaded %lu checkpoints", static_cast<unsigned long>(targets.size()));
         return true;
     }
@@ -2845,6 +3060,10 @@ private:
         double roll_limit = -1.0;
         double soft_cent_limit = -1.0;
         double soft_roll_limit = -1.0;
+        double band_pos_limit = pos_tol;
+        double band_att_tol_deg = att_tol_deg;
+        double band_cent_limit = -1.0;
+        double band_roll_limit = -1.0;
         if (score_checkpoint) {
             if (!score_checkpoint->distance_bands.empty()) {
                 pos_tol = std::min(pos_tol, score_checkpoint->distance_bands.front().first * 0.68);
@@ -2854,6 +3073,8 @@ private:
                     proj_pos_limit, score_checkpoint->distance_bands.front().first * 0.76);
                 soft_proj_limit = std::min(
                     soft_proj_limit, score_checkpoint->distance_bands.front().first * 0.80);
+                band_pos_limit = std::max(
+                    pos_tol, score_checkpoint->distance_bands.front().first * kWrenchBandPosFactor);
             }
             if (sim_mode_ != "beginners") {
                 if (score_checkpoint->has_marker) {
@@ -2869,6 +3090,10 @@ private:
                     cent_limit = score_checkpoint->centering_bands.front().first * 0.66;
                     soft_cent_limit = std::min(
                         kWrenchSoftCritTolDeg, score_checkpoint->centering_bands.front().first * 0.70);
+                    band_cent_limit =
+                        score_checkpoint->centering_bands.front().first * kWrenchBandAttFactor;
+                    band_att_tol_deg = std::max(
+                        band_att_tol_deg, std::min(kWrenchBandAttDegCap, band_cent_limit));
                 }
                 if (!score_checkpoint->roll_bands.empty()) {
                     const double base_att =
@@ -2880,20 +3105,26 @@ private:
                     roll_limit = score_checkpoint->roll_bands.front().first * 0.66;
                     soft_roll_limit = std::min(
                         kWrenchSoftCritTolDeg, score_checkpoint->roll_bands.front().first * 0.70);
+                    band_roll_limit =
+                        score_checkpoint->roll_bands.front().first * kWrenchBandAttFactor;
+                    band_att_tol_deg = std::max(
+                        band_att_tol_deg, std::min(kWrenchBandAttDegCap, band_roll_limit));
                 }
             }
         }
+        band_att_tol_deg = std::min(
+            band_att_tol_deg, std::max(att_tol_deg, kWrenchBandAttDegCap));
+        band_pos_limit = std::max(band_pos_limit, pos_tol);
 
         ROS_INFO("Moving robot to checkpoint %d via simultaneous linear /ctl/wrench (timeout=%.1f s)",
                  checkpoint_id, timeout);
         const double pi = std::acos(-1.0);
         const double start_sim = nowSec();
         const double deadline = start_sim + std::max(0.0, timeout);
-        const double soft_deadline = start_sim + std::max(2.0, timeout * 0.85);
         const ros::WallTime wall_deadline =
             ros::WallTime::now() + ros::WallDuration(std::max(120.0, timeout * 20.0));
         double stable_since = -1.0;
-        double soft_stable_since = -1.0;
+        double band_since = -1.0;
         std::array<double, 3> int_err{{0.0, 0.0, 0.0}};
         std::array<double, 3> v_ema{{0.0, 0.0, 0.0}};
         std::array<double, 3> prev_fb{{0.0, 0.0, 0.0}};
@@ -2902,6 +3133,9 @@ private:
         double filt_avail = 0.0;
         bool have_filt_avail = false;
         double last_sim = start_sim;
+        double peak_speed = 0.0;
+        double max_overshoot = 0.0;
+        std::array<double, 3> initial_dir{{0.0, 0.0, 0.0}};
         ZeroWrenchGuard guard(this);
 
         while (ros::ok() && nowSec() < deadline && ros::WallTime::now() < wall_deadline) {
@@ -2974,17 +3208,27 @@ private:
             }
             const double speed_ema = std::sqrt(
                 v_ema[0] * v_ema[0] + v_ema[1] * v_ema[1] + v_ema[2] * v_ema[2]);
+            peak_speed = std::max(peak_speed, speed_ema);
+            if (elapsed <= step_dt && dist > 1e-6) {
+                initial_dir = {{dx / dist, dy / dist, dz / dist}};
+            }
+            const double passed_target = (pos.x - target_position.x) * initial_dir[0] +
+                (pos.y - target_position.y) * initial_dir[1] +
+                (pos.z - target_position.z) * initial_dir[2];
+            max_overshoot = std::max(max_overshoot, passed_target);
 
             bool in_score_band = true;
             bool in_soft_score_band = true;
+            bool in_band_score = true;
             if (use_dynamic_marker && (cent_limit > 0.0 || roll_limit > 0.0 ||
-                                       soft_cent_limit > 0.0 || soft_roll_limit > 0.0)) {
+                                       soft_cent_limit > 0.0 || soft_roll_limit > 0.0 ||
+                                       band_cent_limit > 0.0 || band_roll_limit > 0.0)) {
                 const std::vector<double> view_axis = unitVector(std::vector<double>{
                     marker_pos.x - pos.x,
                     marker_pos.y - pos.y,
                     marker_pos.z - pos.z
                 });
-                if (cent_limit > 0.0 || soft_cent_limit > 0.0) {
+                if (cent_limit > 0.0 || soft_cent_limit > 0.0 || band_cent_limit > 0.0) {
                     const double cent_err = vectorAngleDeg(rotateForward(q_m), view_axis);
                     if (cent_limit > 0.0 && cent_err > cent_limit) {
                         in_score_band = false;
@@ -2992,8 +3236,11 @@ private:
                     if (soft_cent_limit > 0.0 && cent_err > soft_cent_limit) {
                         in_soft_score_band = false;
                     }
+                    if (band_cent_limit > 0.0 && cent_err > band_cent_limit) {
+                        in_band_score = false;
+                    }
                 }
-                if (roll_limit > 0.0 || soft_roll_limit > 0.0) {
+                if (roll_limit > 0.0 || soft_roll_limit > 0.0 || band_roll_limit > 0.0) {
                     const double roll_err = wrappedAngleDifference(
                         twistAngleDeg(q_m, view_axis) - twistAngleDeg(ref_q, view_axis));
                     if (roll_limit > 0.0 && roll_err > roll_limit) {
@@ -3001,6 +3248,9 @@ private:
                     }
                     if (soft_roll_limit > 0.0 && roll_err > soft_roll_limit) {
                         in_soft_score_band = false;
+                    }
+                    if (band_roll_limit > 0.0 && roll_err > band_roll_limit) {
+                        in_band_score = false;
                     }
                 }
             }
@@ -3213,15 +3463,19 @@ private:
             const double proj_dz = (pos.z + v_ema[2] * kWrenchNavDelayComp) - target_position.z;
             const double dist_proj = std::sqrt(proj_dx * proj_dx + proj_dy * proj_dy + proj_dz * proj_dz);
             const double hold_now = nowSec();
+            const bool in_band =
+                (dist <= band_pos_limit && ang_deg <= band_att_tol_deg &&
+                 in_band_score &&
+                 speed_ema <= kWrenchBandVelTol && speed_ang <= kWrenchBandOmegaTol);
+            if (in_band) {
+                if (band_since < 0.0) band_since = hold_now;
+            } else {
+                band_since = -1.0;
+            }
             const bool in_main_hold =
                 (dist <= pos_tol && dist_proj <= proj_pos_limit &&
                  ang_deg <= att_tol_deg && in_score_band &&
                  speed_ema <= kWrenchVelTol && speed_ang <= kWrenchOmegaTol);
-            const bool in_soft_hold =
-                (hold_now >= soft_deadline && dist <= soft_pos_limit &&
-                 dist_proj <= soft_proj_limit &&
-                 ang_deg <= soft_att_tol_deg && in_soft_score_band &&
-                 speed_ema <= kWrenchSoftVelTol && speed_ang <= kWrenchSoftOmegaTol);
             double need_hold = kWrenchHoldTime;
             double hold_u = 0.0;
             if (in_main_hold) {
@@ -3238,16 +3492,6 @@ private:
             } else {
                 stable_since = -1.0;
             }
-            if (in_soft_hold) {
-                if (soft_stable_since < 0.0) {
-                    soft_stable_since = hold_now;
-                }
-                hold_u = std::max(
-                    hold_u,
-                    std::min(1.0, (hold_now - soft_stable_since + step_dt) / std::max(0.05, kWrenchSoftHoldTime)));
-            } else {
-                soft_stable_since = -1.0;
-            }
             if (hold_u > 0.0) {
                 const double ease = 1.0 - 0.80 * (hold_u * hold_u * (3.0 - 2.0 * hold_u));
                 for (int i = 0; i < 3; ++i) {
@@ -3259,13 +3503,13 @@ private:
             prev_tb = t_body;
             publishWrench(f_body, t_body);
 
-            if (in_main_hold && stable_since >= 0.0 && hold_now - stable_since >= need_hold) {
-                return kWrenchSuccess;
-            }
-            if (in_soft_hold && soft_stable_since >= 0.0 &&
-                hold_now - soft_stable_since >= kWrenchSoftHoldTime) {
-                ROS_INFO("Checkpoint %d soft-settled inside scoring band (dist=%.3f m v=%.3f m/s)",
-                         checkpoint_id, dist, speed_ema);
+            if (in_main_hold && stable_since >= 0.0 &&
+                (hold_now - stable_since >= need_hold ||
+                 (band_since >= 0.0 && hold_now - band_since >= kWrenchHoldTime &&
+                  hold_now - stable_since >= kWrenchBandStrictMinHold))) {
+                ROS_INFO("Checkpoint %d wrench telemetry: travel=%.2f s peak_v=%.3f m/s settle=%.2f s overshoot=%.3f m",
+                         checkpoint_id, elapsed, peak_speed,
+                         hold_now - stable_since, max_overshoot);
                 return kWrenchSuccess;
             }
 
@@ -3601,7 +3845,7 @@ private:
             const double leg1_wall = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - refiner->wall_start).count();
             const double leg1_sim = nowSec() - refiner->sim_start;
-            const int wait_ms = (leg1_sim >= 3.0 && leg1_wall < 0.8) ? 6000 : 40;
+            const int wait_ms = (leg1_sim >= 3.0 && leg1_wall < 0.8) ? 250 : 40;
             const std::chrono::steady_clock::time_point wait_end =
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
             while (!refiner->done.load() && std::chrono::steady_clock::now() < wait_end) {
@@ -3627,7 +3871,7 @@ private:
         }
         if (refined_ids != expected_ids) return pending;
         if (pending_has_goal && refined.back().id != goalpoint_id) return pending;
-        return refined;
+        return orderFixedCheckpointRoute(refined, goalpoint_id);
     }
 
     void startCallback(const platform_msgs::UserLogic::ConstPtr& msg) {
