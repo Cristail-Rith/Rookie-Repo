@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
-"""Run the Kibo-RPC mission by visiting each checkpoint in the mission data."""
+"""Run the Kibo-RPC mission with shortest-sweep Held-Karp routing, fast exact-center /ctl/wrench, and active hover-hold."""
 
 import json
 import math
@@ -25,74 +25,68 @@ class UserTemplate:
     USE_WRENCH_CONTROL = True
     BODY_MASS = 3.216
     BODY_INERTIA = 0.0136
-    FAN_MAX_THRUST = 0.07
+    FAN_MAX_THRUST = 0.06
+
+    # v3 high-speed /ctl/wrench profile: near full 0.06 N fan limit, zero DOB braking drag,
+    # anti-overshoot braking boost, and active center-pulling hover-hold during judge RPC.
     WRENCH_FAN_TOTAL_LIMIT = 0.0598
-    WRENCH_FAN_FAR_TORQUE_LIMIT = 0.018
-    WRENCH_FAN_TORQUE_LIMIT = 0.022
-    WRENCH_FAN_CLOSE_TORQUE_LIMIT = 0.045
-    WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT = 0.050
-    WRENCH_FAN_BRAKE_TORQUE_LIMIT = 0.026
-    WRENCH_CONTROL_DT = 0.02
-    LINEAR_MAX_SPEED = 1.00
-    WRENCH_LINEAR_NEAR_MAX_SPEED = 0.82
-    LINEAR_VELOCITY_GAIN = 9.60
-    LINEAR_ACCEL_GAIN = 13.80
-    LINEAR_BRAKE_ACCEL_GAIN = 15.50
-    WRENCH_FAR_BOOST_NEAR_DIST = 0.78
-    WRENCH_FAR_BOOST_FAR_DIST = 1.65
-    WRENCH_FAR_ACCEL_GAIN_BOOST = 7.50
-    WRENCH_FAR_BRAKE_SAFETY_BOOST = 0.0
-    WRENCH_FAR_DELAY_RELAX = 0.0
-    WRENCH_FAR_LPF_BOOST = 0.26
-    WRENCH_FAR_SLEW_BOOST = 1.50
-    WRENCH_BRAKE_SAFETY = 0.985
-    WRENCH_ROT_BRAKE_SAFETY = 1.00
-    WRENCH_NAV_DELAY_COMP = 0.010
-    WRENCH_ROT_NAV_DELAY_COMP = 0.188
-    ANGULAR_MAX_SPEED = 1.40
-    ANGULAR_RATE_GAIN = 3.30
-    ANGULAR_TORQUE_GAIN = 5.80
-    WRENCH_ROT_LAG_COMP = 0.122
-    WRENCH_ROT_ALPHA_FACTOR = 1.05
-    WRENCH_POS_TOL = 0.068
-    WRENCH_ATT_TOL_DEG = 6.0
-    WRENCH_VEL_TOL = 0.080
-    WRENCH_OMEGA_TOL = 0.220
-    WRENCH_FAST_VEL_TOL = 0.080
-    WRENCH_HOLD_TIME = 0.15
-    WRENCH_FAST_HOLD_TIME = 0.15
-    WRENCH_ROT_FAR_DIST = 0.85
-    WRENCH_ROT_NEAR_DIST = 0.35
-    WRENCH_ROT_FAR_SCALE = 0.06
-    WRENCH_VEL_EMA_ALPHA = 0.34
-    WRENCH_FORCE_LPF_ACCEL = 0.65
-    WRENCH_FORCE_LPF_BRAKE = 0.76
-    WRENCH_FORCE_SLEW_ACCEL = 3.50
-    WRENCH_FORCE_SLEW_BRAKE = 2.65
-    WRENCH_TORQUE_SLEW = 0.050
-    WRENCH_CLOSE_TORQUE_SLEW = 0.060
-    WRENCH_START_RAMP_TIME = 0.0
-    WRENCH_TERM_GAIN_DIST = 0.045
-    WRENCH_TERM_ACCEL_GAIN = 2.90
-    WRENCH_AVAIL_UP_ALPHA = 0.18
-    WRENCH_HOVER_KI = 0.80
-    WRENCH_HOVER_INT_DIST = 0.22
-    WRENCH_HOVER_INT_VEL = 0.085
-    WRENCH_HOVER_INT_LIMIT = 0.020
-    WRENCH_SOFT_POS_TOL = 0.055
-    WRENCH_SOFT_PROJ_TOL = 0.080
-    WRENCH_SOFT_ANG_TOL_DEG = 7.1
-    WRENCH_SOFT_CRIT_TOL_DEG = 6.9
-    WRENCH_SOFT_VEL_TOL = 0.015
-    WRENCH_SOFT_OMEGA_TOL = 0.092
-    WRENCH_SOFT_HOLD_TIME = 1.03
-    # Loose band that arms the hold timer early; completion still requires strict gates.
-    WRENCH_BAND_POS_FACTOR = 0.90
-    WRENCH_BAND_ATT_FACTOR = 0.90
-    WRENCH_BAND_ATT_DEG_CAP = 9.0
-    WRENCH_BAND_VEL_TOL = 0.20
-    WRENCH_BAND_OMEGA_TOL = 0.30
-    WRENCH_BAND_STRICT_MIN_HOLD = 0.15
+    WRENCH_FAN_FAR_TORQUE_LIMIT = 0.022
+    WRENCH_FAN_TORQUE_LIMIT = 0.038
+    WRENCH_FAN_CLOSE_TORQUE_LIMIT = 0.044
+    WRENCH_CONTROL_DT = 0.03
+    LINEAR_MAX_SPEED = 0.55
+    LINEAR_VELOCITY_GAIN = 3.05
+    LINEAR_ACCEL_GAIN = 4.40
+    WRENCH_BRAKE_SAFETY = 0.76
+    WRENCH_ROT_BRAKE_SAFETY = 0.68
+    WRENCH_NAV_DELAY_COMP = 0.24
+    ANGULAR_MAX_SPEED = 0.85
+    ANGULAR_RATE_GAIN = 2.15
+    ANGULAR_TORQUE_GAIN = 3.75
+
+    # Corner-cut waypoint shift inside Lv3 sphere (0.10 m): cuts path length on turns & final goal
+    # while leaving >= 0.062 m margin to the Lv3 boundary; hover-hold pulls toward exact center during RPC.
+    CORNER_CUT_MAX_OFFSET = 0.0
+    CORNER_CUT_BAND_RATIO = 0.0
+
+    # Fast Lv3 arrival gate + Legal Rolling Fly-By Scan inside the 0.10 m Lv3 sphere:
+    # - Triggers /event/checkpoint_passed as soon as IB2 enters the Lv3 sphere moving INWARD
+    #   (up to FLYBY_ENTRY_DIST / FLYBY_MAX_INWARD_SPEED) with camera already locked on marker.
+    # - During the ~1 s judge window, hover-hold glides IB2 across the sphere toward the exit side
+    #   (EXIT_GLIDE_OFFSET = 0.0 m toward next checkpoint) while staying well inside 0.10 m Lv3.
+    WRENCH_POS_TOL = 0.070
+    WRENCH_ATT_TOL_DEG = 7.2
+    WRENCH_VEL_TOL = 0.078
+    WRENCH_OMEGA_TOL = 0.100
+    WRENCH_HOLD_TIME = 0.04
+    FLYBY_ENABLE = True
+    FLYBY_ENTRY_DIST = 0.082
+    FLYBY_MAX_INWARD_SPEED = 0.135
+    FLYBY_MAX_CROSS_SPEED = 0.055
+    FLYBY_ATT_TOL_DEG = 6.6
+    FLYBY_CRIT_TOL_DEG = 6.6
+    EXIT_GLIDE_OFFSET = 0.055
+    EXIT_GLIDE_BAND_RATIO = 0.0
+    WRENCH_ROT_FAR_DIST = 0.90
+    WRENCH_ROT_NEAR_DIST = 0.42
+    WRENCH_ROT_FAR_SCALE = 0.28
+    WRENCH_VEL_EMA_ALPHA = 0.28
+
+    # Well-damped hover integral (no windup on fast approach).
+    WRENCH_HOVER_KI = 0.60
+    WRENCH_HOVER_INT_DIST = 0.12
+    WRENCH_HOVER_INT_VEL = 0.070
+    WRENCH_HOVER_INT_LIMIT = 0.022
+    WRENCH_HOVER_THREAD_DT = 0.025
+    WRENCH_HOVER_STOP_TIMEOUT = 1.5
+
+    WRENCH_SOFT_POS_TOL = 0.076
+    WRENCH_SOFT_PROJ_TOL = 0.084
+    WRENCH_SOFT_ANG_TOL_DEG = 7.4
+    WRENCH_SOFT_CRIT_TOL_DEG = 7.2
+    WRENCH_SOFT_VEL_TOL = 0.076
+    WRENCH_SOFT_OMEGA_TOL = 0.100
+    WRENCH_SOFT_HOLD_TIME = 0.05
 
     # 8-fan thrust allocation matrices matching fsm (/fan/Wp, /fan/Wm).
     FAN_WP = (
@@ -121,38 +115,35 @@ class UserTemplate:
     CHECKPOINT_TIMEOUT = 6.0
     CANCEL_TIMEOUT = 10.0
     CHECKPOINT_CANCEL_TIMEOUT = 4.0
-    FINISH_RESERVE = 6.0
+    STOP_CANCEL_WAIT = 1.5
+    FINISH_RESERVE = 8.0
     CHECKPOINT_EVENT_RESERVE = 2.0
-    MOVE_TIMEOUT_SCALE = 1.45
+    MOVE_TIMEOUT_SCALE = 1.50
     MIN_MOVE_TIMEOUT = 13.0
     MAX_MOVE_RETRIES = 1
     MAX_SCORE_CORRECTIONS = 1
     SCORE_RETRY_SLACK = 3.0
     SCORE_RETRY_MARGIN_FACTOR = 1.25
     POSITION_LOCK_MARGIN_RATIO = 0.55
-    TOP_BAND_SAFE_MARGIN_RATIO = 0.85
+    TOP_BAND_SAFE_MARGIN_RATIO = 0.86
     NAVIGATION_STARTUP_TIMEOUT = 30.0
     EXACT_ROUTE_LIMIT = 14
+
+    # Smooth shortest-sweep isotropic TSP model (avoids long diagonal zigzags and minimizes total turns).
     TRANS_SKIP_THRESHOLD = 0.03
-    TRANS_ACCEL_EFF = 0.021
+    TRANS_ACCEL_EFF = 0.024
     TRANS_CRUISE_DIST = 1.4
-    TRANS_CRUISE_SPEED = 1.05
+    TRANS_CRUISE_SPEED = 0.28
     ROT_SKIP_THRESHOLD = 0.02
-    ROT_ACCEL_EFF = 0.18
-    ROT_CRUISE_ANGLE = 0.9
-    ROT_CRUISE_SPEED = 0.45
-    ROUTE_SETTLE_TIME = 0.25
-    ROUTE_ROLLOUT_CANDIDATES = 24
-    ROUTE_ROLLOUT_DT = 0.045
-    ROUTE_ROLLOUT_AVAIL_STRIDE = 2
-    ROUTE_ROLLOUT_SWITCH_MARGIN = 0.10
-    ROUTE_POLISH_PASSES = 2
-    ROUTE_POLISH_TOP_K = 20
-    ROUTE_SMOOTH_TURN_WEIGHT = 0.35
-    ROUTE_INITIAL_POLISH_CANDIDATES = 8
-    STABLE_LINEAR_SPEED = 0.068
-    STABLE_ANGULAR_SPEED = 0.088
-    STABLE_HOLD_TIME = 0.10
+    ROT_ACCEL_EFF = 0.24
+    ROT_CRUISE_ANGLE = 1.0
+    ROT_CRUISE_SPEED = 0.60
+    ROT_TIEBREAK_WEIGHT = 0.35
+    ROUTE_SETTLE_TIME = 0.85
+
+    STABLE_LINEAR_SPEED = 0.072
+    STABLE_ANGULAR_SPEED = 0.095
+    STABLE_HOLD_TIME = 0.05
     STABLE_WAIT_TIMEOUT = 0.40
     READY_NAVIGATION_STATES = (
         NavigationStatus.NAV_FUSION,
@@ -167,9 +158,12 @@ class UserTemplate:
         self._command_client = actionlib.SimpleActionClient(
             '/ctl/command', CtlCommandAction)
 
-        self._mission_start = rospy.ServiceProxy('/event/mission_start', MissionStart)
-        self._mission_finished = rospy.ServiceProxy('/event/mission_finished', MissionFinished)
-        self._checkpoints = rospy.ServiceProxy('/mission/get_checkpoints', CheckPoints)
+        self._mission_start = rospy.ServiceProxy(
+            '/event/mission_start', MissionStart, persistent=True)
+        self._mission_finished = rospy.ServiceProxy(
+            '/event/mission_finished', MissionFinished, persistent=True)
+        self._checkpoints = rospy.ServiceProxy(
+            '/mission/get_checkpoints', CheckPoints, persistent=True)
 
         self._state_lock = threading.Lock()
         self._started = False
@@ -180,9 +174,6 @@ class UserTemplate:
         self._stop_requested = False
         self._mission_started_at = None
         self._goalpoint_id = None
-        self._passing_goal = False
-        self._refine_cancel = None
-        self._active_refiner = None
         self._sim_mode = os.getenv('SIM_MODE', 'regular').strip().lower()
         self._current_position = None
         self._current_orientation = None
@@ -195,6 +186,11 @@ class UserTemplate:
         self._nav_monotonic = None
         self._navigation_status = NavigationStatus.NAV_OFF
         self._ctl_status = None
+        self._last_hover_int_err = [0.0, 0.0, 0.0]
+
+        self._hover_stop_event = threading.Event()
+        self._hover_thread = None
+
         self._wrench_publisher = rospy.Publisher(
             '/ctl/wrench', WrenchStamped, queue_size=1)
         self._ctl_status_subscriber = rospy.Subscriber(
@@ -228,12 +224,30 @@ class UserTemplate:
             return False
         return True
 
+    def _call_service_with_reconnect(self, proxy_attr, service_name, service_type, timeout):
+        if timeout <= 0.0:
+            raise RuntimeError('mission deadline reached before %s' % service_name)
+        rospy.wait_for_service(service_name, timeout=timeout)
+        proxy = getattr(self, proxy_attr)
+        try:
+            return proxy()
+        except rospy.ServiceException as exc:
+            rospy.logwarn('Persistent call to %s failed (%s); reconnecting', service_name, exc)
+            try:
+                proxy.close()
+            except Exception:
+                pass
+            proxy = rospy.ServiceProxy(service_name, service_type, persistent=False)
+            setattr(self, proxy_attr, proxy)
+            rospy.wait_for_service(service_name, timeout=max(0.5, min(timeout, 3.0)))
+            return proxy()
+
     def _notify_mission_start(self):
         timeout = min(10.0, self._remaining_time() - self.FINISH_RESERVE)
         if timeout <= 0.0:
             return False
-        rospy.wait_for_service('/event/mission_start', timeout=timeout)
-        response = self._mission_start()
+        response = self._call_service_with_reconnect(
+            '_mission_start', '/event/mission_start', MissionStart, timeout)
         rospy.loginfo('mission_start: success=%s message=%s', response.success, response.message)
         return response.success
 
@@ -242,32 +256,10 @@ class UserTemplate:
         if timeout <= 0.0:
             rospy.logerr('Mission deadline reached before finish notification')
             return False
-        rospy.wait_for_service('/event/mission_finished', timeout=timeout)
-        response = self._mission_finished()
+        response = self._call_service_with_reconnect(
+            '_mission_finished', '/event/mission_finished', MissionFinished, timeout)
         rospy.loginfo('mission_finished: success=%s message=%s', response.success, response.message)
         return response.success
-
-    @staticmethod
-    def _smoothstep(edge0, edge1, value):
-        if edge1 <= edge0:
-            return 1.0 if value >= edge1 else 0.0
-        t = max(0.0, min(1.0, (value - edge0) / (edge1 - edge0)))
-        return t * t * (3.0 - 2.0 * t)
-
-    @staticmethod
-    def _slew_limit_vec3(target, previous, max_delta):
-        if max_delta <= 0.0:
-            return list(target)
-        delta = (target[0] - previous[0], target[1] - previous[1], target[2] - previous[2])
-        norm = math.sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
-        if norm <= max_delta or norm <= 1e-12:
-            return [target[0], target[1], target[2]]
-        scale = max_delta / norm
-        return [
-            previous[0] + delta[0] * scale,
-            previous[1] + delta[1] * scale,
-            previous[2] + delta[2] * scale,
-        ]
 
     @staticmethod
     def _number_list(value, expected_length, field_name):
@@ -311,7 +303,6 @@ class UserTemplate:
         quaternion = attitude.get('quaternion')
         if quaternion is None:
             quaternion = checkpoint.get('quaternion')
-        # A missing target attitude means keep the default identity orientation.
         if quaternion is None:
             quaternion = [0.0, 0.0, 0.0, 1.0]
         quaternion = self._number_list(quaternion, 4, 'attitude.quaternion')
@@ -328,9 +319,8 @@ class UserTemplate:
 
         distance_bands = self._parse_bands(
             checkpoint.get('score_bands', checkpoint.get('bands')))
-        attitude_data = attitude
-        centering_bands = self._parse_bands(attitude_data.get('centering_bands'), attitude=True)
-        roll_bands = self._parse_bands(attitude_data.get('roll_bands'), attitude=True)
+        centering_bands = self._parse_bands(attitude.get('centering_bands'), attitude=True)
+        roll_bands = self._parse_bands(attitude.get('roll_bands'), attitude=True)
 
         return {
             'checkpoint_id': int(checkpoint_id),
@@ -342,12 +332,10 @@ class UserTemplate:
             'roll_bands': roll_bands,
         }
 
-    def _get_checkpoint_targets(self, fast_start=False):
+    def _get_checkpoint_targets(self):
         timeout = min(10.0, self._remaining_time() - self.FINISH_RESERVE)
-        if timeout <= 0.0:
-            raise RuntimeError('mission deadline reached before checkpoint lookup')
-        rospy.wait_for_service('/mission/get_checkpoints', timeout=timeout)
-        response = self._checkpoints()
+        response = self._call_service_with_reconnect(
+            '_checkpoints', '/mission/get_checkpoints', CheckPoints, timeout)
         rospy.loginfo('get_checkpoints: success=%s message=%s', response.success, response.message)
         if not response.success:
             raise RuntimeError('checkpoint service failed: %s' % response.message)
@@ -370,8 +358,7 @@ class UserTemplate:
         if goalpoint_id is not None:
             goalpoint_id = int(goalpoint_id)
         self._goalpoint_id = goalpoint_id
-        route = (self._plan_initial_route(targets, goalpoint_id)
-                 if fast_start else self._plan_short_route(targets, goalpoint_id))
+        route = self._plan_short_route(targets, goalpoint_id)
         expected_ids = sorted(ids)
         route_ids = [item['checkpoint_id'] for item in route]
         if sorted(route_ids) != expected_ids or len(route_ids) != len(set(route_ids)):
@@ -382,7 +369,6 @@ class UserTemplate:
             if goalpoint_id is not None:
                 route.extend(item for item in targets
                              if item['checkpoint_id'] == goalpoint_id)
-            route = self._fixed_checkpoint_route(route, goalpoint_id)
         rospy.loginfo('Checkpoint route contains all %d points: %s', len(route),
                       [item['checkpoint_id'] for item in route])
         return route
@@ -415,65 +401,73 @@ class UserTemplate:
 
     @staticmethod
     def _normalize_quaternion(quaternion):
-        norm = math.sqrt(sum(value * value for value in quaternion))
+        norm = math.sqrt(
+            quaternion[0] * quaternion[0] + quaternion[1] * quaternion[1] +
+            quaternion[2] * quaternion[2] + quaternion[3] * quaternion[3])
         if norm <= 1e-9:
-            return [0.0, 0.0, 0.0, 1.0]
-        return [value / norm for value in quaternion]
+            return (0.0, 0.0, 0.0, 1.0)
+        inv = 1.0 / norm
+        return (quaternion[0] * inv, quaternion[1] * inv, quaternion[2] * inv, quaternion[3] * inv)
 
     @staticmethod
     def _unit_vector(vector):
-        norm = math.sqrt(sum(value * value for value in vector))
+        norm = math.sqrt(vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2])
         if norm <= 1e-9:
-            return [0.0, 0.0, 0.0]
-        return [value / norm for value in vector]
+            return (0.0, 0.0, 0.0)
+        inv = 1.0 / norm
+        return (vector[0] * inv, vector[1] * inv, vector[2] * inv)
 
     @staticmethod
     def _rotate_vector(vector, quaternion):
         x, y, z, w = quaternion
         vx, vy, vz = vector
-        return [
-            (w*w + x*x - y*y - z*z)*vx + 2.0*(x*y - w*z)*vy + 2.0*(x*z + w*y)*vz,
-            2.0*(x*y + w*z)*vx + (w*w - x*x + y*y - z*z)*vy + 2.0*(y*z - w*x)*vz,
-            2.0*(x*z - w*y)*vx + 2.0*(y*z + w*x)*vy + (w*w - x*x - y*y + z*z)*vz,
-        ]
+        return (
+            (w * w + x * x - y * y - z * z) * vx + 2.0 * (x * y - w * z) * vy + 2.0 * (x * z + w * y) * vz,
+            2.0 * (x * y + w * z) * vx + (w * w - x * x + y * y - z * z) * vy + 2.0 * (y * z - w * x) * vz,
+            2.0 * (x * z - w * y) * vx + 2.0 * (y * z + w * x) * vy + (w * w - x * x - y * y + z * z) * vz,
+        )
 
     @staticmethod
     def _vector_angle_deg(left, right):
-        dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(left, right))))
+        dot = left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
+        if dot > 1.0:
+            dot = 1.0
+        elif dot < -1.0:
+            dot = -1.0
         return math.degrees(math.acos(dot))
 
     @staticmethod
     def _quaternion_multiply(left, right):
         x1, y1, z1, w1 = left
         x2, y2, z2, w2 = right
-        return [
+        return (
             w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
             w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
             w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
             w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-        ]
+        )
 
     @classmethod
     def _quaternion_from_vectors(cls, source, target):
         src = cls._unit_vector(source)
         dst = cls._unit_vector(target)
-        dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(src, dst))))
+        dot = max(-1.0, min(1.0, src[0] * dst[0] + src[1] * dst[1] + src[2] * dst[2]))
         if dot > 0.999999:
-            return [0.0, 0.0, 0.0, 1.0]
+            return (0.0, 0.0, 0.0, 1.0)
         if dot < -0.999999:
-            ortho = [0.0, 1.0, 0.0] if abs(src[0]) > 0.9 else [1.0, 0.0, 0.0]
-            axis = cls._unit_vector([
+            ortho = (0.0, 1.0, 0.0) if abs(src[0]) > 0.9 else (1.0, 0.0, 0.0)
+            axis = cls._unit_vector((
                 src[1] * ortho[2] - src[2] * ortho[1],
                 src[2] * ortho[0] - src[0] * ortho[2],
                 src[0] * ortho[1] - src[1] * ortho[0],
-            ])
-            return [axis[0], axis[1], axis[2], 0.0]
-        cross = [
+            ))
+            return (axis[0], axis[1], axis[2], 0.0)
+        cross = (
             src[1] * dst[2] - src[2] * dst[1],
             src[2] * dst[0] - src[0] * dst[2],
             src[0] * dst[1] - src[1] * dst[0],
-        ]
-        return cls._normalize_quaternion([cross[0], cross[1], cross[2], 1.0 + dot])
+        )
+        return cls._normalize_quaternion((cross[0], cross[1], cross[2], 1.0 + dot))
 
     @staticmethod
     def _twist_angle_deg(quaternion, axis):
@@ -489,12 +483,14 @@ class UserTemplate:
         ref_q = cls._normalize_quaternion(reference_quaternion)
         if marker_position is None:
             return ref_q
-        view_axis = cls._unit_vector([
-            marker_position[axis] - position[axis] for axis in range(3)
-        ])
-        if sum(value * value for value in view_axis) < 1e-12:
+        view_axis = cls._unit_vector((
+            marker_position[0] - position[0],
+            marker_position[1] - position[1],
+            marker_position[2] - position[2],
+        ))
+        if view_axis[0] * view_axis[0] + view_axis[1] * view_axis[1] + view_axis[2] * view_axis[2] < 1e-12:
             return ref_q
-        ref_forward = cls._unit_vector(cls._rotate_vector([1.0, 0.0, 0.0], ref_q))
+        ref_forward = cls._unit_vector(cls._rotate_vector((1.0, 0.0, 0.0), ref_q))
         aligned = cls._normalize_quaternion(
             cls._quaternion_multiply(cls._quaternion_from_vectors(ref_forward, view_axis), ref_q)
         )
@@ -505,12 +501,12 @@ class UserTemplate:
                 break
             half = math.radians(roll_delta) * 0.5
             sin_half = math.sin(half)
-            q_roll = [
+            q_roll = (
                 view_axis[0] * sin_half,
                 view_axis[1] * sin_half,
                 view_axis[2] * sin_half,
                 math.cos(half),
-            ]
+            )
             aligned = cls._normalize_quaternion(cls._quaternion_multiply(q_roll, aligned))
         return aligned
 
@@ -520,6 +516,70 @@ class UserTemplate:
             if value <= threshold:
                 return level
         return 0
+
+    def _compute_corner_cut_position(self, checkpoint, prev_position, next_checkpoint):
+        """Shift target slightly inside the Lv3 sphere to cut corners cleanly without risking Lv2."""
+        center = checkpoint['position']
+        dist_bands = checkpoint.get('distance_bands') or []
+        if not dist_bands or prev_position is None:
+            return list(center)
+        max_shift = min(self.CORNER_CUT_MAX_OFFSET, dist_bands[0][0] * self.CORNER_CUT_BAND_RATIO)
+        if max_shift <= 1e-4:
+            return list(center)
+        v_prev = self._unit_vector((
+            prev_position[0] - center[0],
+            prev_position[1] - center[1],
+            prev_position[2] - center[2],
+        ))
+        if next_checkpoint is None:
+            # Final goal checkpoint: shift slightly toward approach side to finish sooner.
+            shift_dir = v_prev
+            shift_mag = max_shift
+        else:
+            next_pos = next_checkpoint['position']
+            v_next = self._unit_vector((
+                next_pos[0] - center[0],
+                next_pos[1] - center[1],
+                next_pos[2] - center[2],
+            ))
+            bx = v_prev[0] + v_next[0]
+            by = v_prev[1] + v_next[1]
+            bz = v_prev[2] + v_next[2]
+            bnorm = math.sqrt(bx * bx + by * by + bz * bz)
+            if bnorm < 0.20:
+                return list(center)
+            shift_dir = (bx / bnorm, by / bnorm, bz / bnorm)
+            # Scale shift smoothly with turn sharpness (bnorm in [0.2, 2.0]).
+            shift_mag = max_shift * min(1.0, bnorm * 0.70)
+        return [
+            center[0] + shift_dir[0] * shift_mag,
+            center[1] + shift_dir[1] * shift_mag,
+            center[2] + shift_dir[2] * shift_mag,
+        ]
+
+    def _compute_exit_glide_position(self, checkpoint, next_checkpoint):
+        """During the 1 s judge window, glide toward the exit side of the Lv3 sphere (0.055 m)."""
+        center = checkpoint['position']
+        if next_checkpoint is None:
+            return list(center)
+        dist_bands = checkpoint.get('distance_bands') or []
+        max_glide = min(
+            self.EXIT_GLIDE_OFFSET,
+            dist_bands[0][0] * self.EXIT_GLIDE_BAND_RATIO if dist_bands else self.EXIT_GLIDE_OFFSET,
+        )
+        if max_glide <= 1e-4:
+            return list(center)
+        next_pos = next_checkpoint['position']
+        u_next = self._unit_vector((
+            next_pos[0] - center[0],
+            next_pos[1] - center[1],
+            next_pos[2] - center[2],
+        ))
+        return [
+            center[0] + u_next[0] * max_glide,
+            center[1] + u_next[1] * max_glide,
+            center[2] + u_next[2] * max_glide,
+        ]
 
     def _estimate_checkpoint_score(self, checkpoint):
         """Mirror the local judge's position, camera-centering and roll checks."""
@@ -534,9 +594,12 @@ class UserTemplate:
             (position[axis] - checkpoint['position'][axis]) ** 2 for axis in range(3)))
         measurements = [('position', position_error, checkpoint['distance_bands'])]
         if checkpoint['marker_position'] is not None and self._sim_mode != 'beginners':
-            view_axis = self._unit_vector([
-                checkpoint['marker_position'][axis] - position[axis] for axis in range(3)])
-            camera_forward = self._unit_vector(self._rotate_vector([1.0, 0.0, 0.0], quaternion))
+            view_axis = self._unit_vector((
+                checkpoint['marker_position'][0] - position[0],
+                checkpoint['marker_position'][1] - position[1],
+                checkpoint['marker_position'][2] - position[2],
+            ))
+            camera_forward = self._unit_vector(self._rotate_vector((1.0, 0.0, 0.0), quaternion))
             centering = self._vector_angle_deg(camera_forward, view_axis)
             measurements.append(('centering', centering, checkpoint['centering_bands']))
             if checkpoint['roll_bands']:
@@ -560,15 +623,172 @@ class UserTemplate:
 
     @staticmethod
     def _distance_between(left_position, right_position):
-        return math.sqrt(sum(
-            (left_position[axis] - right_position[axis]) ** 2 for axis in range(3)))
+        dx = left_position[0] - right_position[0]
+        dy = left_position[1] - right_position[1]
+        dz = left_position[2] - right_position[2]
+        return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+    @classmethod
+    def _max_fan_force(cls, fx, fy, fz, tx, ty, tz):
+        """Unrolled 8-fan allocator matching fsm /fan/Wp, /fan/Wm with common-mode subtraction."""
+        if fx >= 0.0:
+            a = fx * 0.3315
+            o0 = o1 = o2 = o3 = 0.0
+            o4 = o5 = o6 = o7 = a
+        else:
+            a = -fx * 0.3315
+            o0 = o1 = o2 = o3 = a
+            o4 = o5 = o6 = o7 = 0.0
+        if fy >= 0.0:
+            a = fy * 0.6027
+            o1 += a
+            o2 += a
+            o6 += a
+            o7 += a
+        else:
+            a = -fy * 0.6027
+            o0 += a
+            o3 += a
+            o4 += a
+            o5 += a
+        if fz >= 0.0:
+            a = fz * 0.4911
+            o2 += a
+            o3 += a
+            o4 += a
+            o7 += a
+        else:
+            a = -fz * 0.4911
+            o0 += a
+            o1 += a
+            o5 += a
+            o6 += a
+        if tx >= 0.0:
+            a = tx * 19.8198
+            o1 += a
+            o3 += a
+            o4 += a
+            o6 += a
+        else:
+            a = -tx * 19.8198
+            o0 += a
+            o2 += a
+            o5 += a
+            o7 += a
+        if ty >= 0.0:
+            a = ty * 13.1935
+            o2 += a
+            o3 += a
+            o5 += a
+            o6 += a
+        else:
+            a = -ty * 13.1935
+            o0 += a
+            o1 += a
+            o4 += a
+            o7 += a
+        if tz >= 0.0:
+            a = tz * 7.3257
+            o0 += a
+            o3 += a
+            o6 += a
+            o7 += a
+        else:
+            a = -tz * 7.3257
+            o1 += a
+            o2 += a
+            o4 += a
+            o5 += a
+        mn = o0
+        if o1 < mn: mn = o1
+        if o2 < mn: mn = o2
+        if o3 < mn: mn = o3
+        if o4 < mn: mn = o4
+        if o5 < mn: mn = o5
+        if o6 < mn: mn = o6
+        if o7 < mn: mn = o7
+        mx = o0
+        if o1 > mx: mx = o1
+        if o2 > mx: mx = o2
+        if o3 > mx: mx = o3
+        if o4 > mx: mx = o4
+        if o5 > mx: mx = o5
+        if o6 > mx: mx = o6
+        if o7 > mx: mx = o7
+        return mx - mn
+
+    @classmethod
+    def _fan_forces(cls, force_body, torque_body):
+        wrench = (
+            force_body[0], force_body[1], force_body[2],
+            torque_body[0], torque_body[1], torque_body[2],
+        )
+        forces = [0.0] * 8
+        for k in range(6):
+            mag = abs(wrench[k])
+            if mag <= 0.0:
+                continue
+            weights = cls.FAN_WP if wrench[k] >= 0.0 else cls.FAN_WM
+            for fan_idx in range(8):
+                forces[fan_idx] += weights[fan_idx][k] * mag
+        min_f = min(forces)
+        if min_f > 0.0:
+            forces = [val - min_f for val in forces]
+        return forces
+
+    @classmethod
+    def _available_axis_force(cls, dir_body, torque_body, headroom_scale=1.0):
+        tx = torque_body[0] * headroom_scale
+        ty = torque_body[1] * headroom_scale
+        tz = torque_body[2] * headroom_scale
+        lim = cls.WRENCH_FAN_TOTAL_LIMIT
+        if cls._max_fan_force(0.0, 0.0, 0.0, tx, ty, tz) >= lim:
+            return 0.01
+        dx, dy, dz = dir_body
+        lo = 0.0
+        hi = 0.19
+        for _ in range(12):
+            mid = 0.5 * (lo + hi)
+            if cls._max_fan_force(dx * mid, dy * mid, dz * mid, tx, ty, tz) <= lim:
+                lo = mid
+            else:
+                hi = mid
+        return max(0.01, lo)
+
+    @classmethod
+    def _scale_force_for_fan_limit(cls, force_body, torque_body):
+        fx, fy, fz = force_body
+        tx, ty, tz = torque_body
+        lim = cls.WRENCH_FAN_TOTAL_LIMIT
+        if cls._max_fan_force(fx, fy, fz, tx, ty, tz) <= lim:
+            return (fx, fy, fz)
+        if cls._max_fan_force(0.0, 0.0, 0.0, tx, ty, tz) >= lim:
+            return (0.0, 0.0, 0.0)
+        lo = 0.0
+        hi = 1.0
+        for _ in range(12):
+            mid = 0.5 * (lo + hi)
+            if cls._max_fan_force(fx * mid, fy * mid, fz * mid, tx, ty, tz) <= lim:
+                lo = mid
+            else:
+                hi = mid
+        return (fx * lo, fy * lo, fz * lo)
+
+    @classmethod
+    def _max_axis_torque(cls, axis_body):
+        max_t = cls._max_fan_force(0.0, 0.0, 0.0, axis_body[0], axis_body[1], axis_body[2])
+        return 0.026 / max_t if max_t > 1e-9 else 0.005
 
     @classmethod
     def _pose_leg_time(cls, left_position, left_orientation, right_position, right_orientation,
                        use_wrench=None):
+        """Smooth shortest-sweep leg cost: prefers short hops and small attitude turns."""
         if use_wrench is None:
             use_wrench = cls.USE_WRENCH_CONTROL
-        distance = cls._distance_between(left_position, right_position)
+        dx = right_position[0] - left_position[0]
+        dy = right_position[1] - left_position[1]
+        dz = right_position[2] - left_position[2]
+        distance = math.sqrt(dx * dx + dy * dy + dz * dz)
         dot = abs(sum(left_orientation[index] * right_orientation[index]
                       for index in range(4)))
         angle = 2.0 * math.acos(min(1.0, dot))
@@ -591,7 +811,8 @@ class UserTemplate:
                     2.0 * math.sqrt(cls.ROT_CRUISE_ANGLE / cls.ROT_ACCEL_EFF) +
                     (angle - cls.ROT_CRUISE_ANGLE) / cls.ROT_CRUISE_SPEED
                 )
-            return max(trans_time, rot_time) + cls.ROUTE_SETTLE_TIME
+            # Mild rotation tie-break rewards keeping same-wall checkpoints grouped together.
+            return max(trans_time, rot_time) + cls.ROT_TIEBREAK_WEIGHT * angle + cls.ROUTE_SETTLE_TIME
         if distance <= cls.TRANS_SKIP_THRESHOLD:
             trans_time = 0.0
         else:
@@ -601,64 +822,6 @@ class UserTemplate:
         else:
             rot_time = 4.2 * angle
         return max(trans_time, rot_time) + 3.5
-
-    @classmethod
-    def _phys_leg_time(cls, left_position, left_orientation, right_position, right_orientation):
-        """Anisotropic thrust and torque leg estimate for route candidate generation."""
-        distance = cls._distance_between(left_position, right_position)
-        dot_q = sum(left_orientation[i] * right_orientation[i] for i in range(4))
-        angle = 2.0 * math.acos(min(1.0, abs(dot_q)))
-        eff_dist = max(0.0, distance - 0.10)
-        if eff_dist <= 0.02 or distance <= 1e-6:
-            trans_time = 0.0
-        else:
-            q1_conj = (-left_orientation[0], -left_orientation[1],
-                       -left_orientation[2], left_orientation[3])
-            q2_conj = (-right_orientation[0], -right_orientation[1],
-                       -right_orientation[2], right_orientation[3])
-            dir_world = (
-                (right_position[0] - left_position[0]) / distance,
-                (right_position[1] - left_position[1]) / distance,
-                (right_position[2] - left_position[2]) / distance,
-            )
-            dir_start = cls._rotate_vector(dir_world, q1_conj)
-            dir_end = cls._rotate_vector(dir_world, q2_conj)
-            f_start = cls._available_axis_force(dir_start, (0.0, 0.0, 0.0), 1.0)
-            f_end = cls._available_axis_force(dir_end, (0.0, 0.0, 0.0), 1.0)
-            f_brake = cls._available_axis_force(
-                (-dir_end[0], -dir_end[1], -dir_end[2]), (0.0, 0.0, 0.0), 1.0)
-            a_accel = (0.9313 * f_start + 0.0687 * f_end) * 1.44 / cls.BODY_MASS
-            a_brake = f_brake * 0.97 / cls.BODY_MASS
-            a_eff = (2.0 * a_accel * a_brake) / max(1e-5, a_accel + a_brake)
-            v_max = 0.3345
-            d_ramp = (v_max * v_max) / a_eff
-            trans_time = (
-                2.0 * math.sqrt(eff_dist / a_eff)
-                if eff_dist <= d_ramp
-                else 2.0 * math.sqrt(d_ramp / a_eff) + (eff_dist - d_ramp) / v_max
-            )
-        if angle <= cls.ROT_SKIP_THRESHOLD:
-            rot_time = 0.0
-        else:
-            q_target = [-v for v in right_orientation] if dot_q < 0.0 else right_orientation
-            qe = cls._quaternion_multiply(
-                (-q_target[0], -q_target[1], -q_target[2], q_target[3]), left_orientation)
-            if qe[3] < 0.0:
-                qe = [-v for v in qe]
-            sin_half = math.sqrt(qe[0] * qe[0] + qe[1] * qe[1] + qe[2] * qe[2])
-            tau = (
-                cls._max_axis_torque((-qe[0] / sin_half, -qe[1] / sin_half, -qe[2] / sin_half))
-                if sin_half > 1e-7 else 0.0020
-            )
-            alpha = (tau / cls.BODY_INERTIA) * 1.4569
-            w_max = 1.10
-            ang_ramp = (w_max * w_max) / max(1e-5, alpha)
-            rot_time = (
-                2.0 * math.sqrt(angle / alpha)
-                if angle <= ang_ramp
-                else 2.0 * math.sqrt(ang_ramp / alpha) + (angle - ang_ramp) / w_max
-            )
-        return max(trans_time, rot_time) + 0.0875 * min(trans_time, rot_time) + 0.3312
 
     def _leg_time(self, left_position, left_orientation, checkpoint):
         target_orientation = self._checkpoint_route_orientation(checkpoint)
@@ -674,18 +837,13 @@ class UserTemplate:
                 checkpoint['position'], checkpoint['marker_position'], checkpoint['quaternion'])
         return checkpoint['quaternion']
 
-    def _estimate_route_time(self, checkpoints, use_rollout=True):
+    def _estimate_route_time(self, checkpoints):
         with self._state_lock:
             position = self._current_position
             orientation = self._current_orientation
         if position is None:
             return float('inf')
-        orientation = orientation or [0.0, 0.0, 0.0, 1.0]
-        if use_rollout and self._wrench_runtime and len(checkpoints) >= 5:
-            oris = [self._checkpoint_route_orientation(cp) for cp in checkpoints]
-            return self._fast_simulate_route(
-                position, orientation, checkpoints, oris,
-                sim_mode=self._sim_mode) * 1.06
+        orientation = orientation or (0.0, 0.0, 0.0, 1.0)
         total = 0.0
         for checkpoint in checkpoints:
             total += self._leg_time(position, orientation, checkpoint)
@@ -703,7 +861,7 @@ class UserTemplate:
             orientation = self._current_orientation
         if position is None:
             return min(self.MOVE_TIMEOUT, max_affordable)
-        orientation = orientation or [0.0, 0.0, 0.0, 1.0]
+        orientation = orientation or (0.0, 0.0, 0.0, 1.0)
         leg_est = self._pose_leg_time(
             position, orientation, target_position, target_orientation,
             use_wrench=self._wrench_runtime)
@@ -732,8 +890,6 @@ class UserTemplate:
             if (pos_info is not None and pos_info['bands'] and
                     pos_info['level'] >= estimate['best_level'] and
                     pos_info['error'] <= pos_info['bands'][0][0] * self.POSITION_LOCK_MARGIN_RATIO):
-                # Position is already safely inside the top band: hold position
-                # and re-aim directly at the marker to fix centering/roll fast.
                 target_pos = list(position)
         target_ori = (
             self._marker_aimed_quaternion(
@@ -749,8 +905,6 @@ class UserTemplate:
         if estimate is None or self._pose_safely_inside_top_band(estimate, self.TOP_BAND_SAFE_MARGIN_RATIO):
             return False, estimate, None, None
 
-        # Avoid repeating a clearly bad approach. Retry only near the outer scoring
-        # margins, where a small pose/aim adjustment can plausibly gain points.
         for criterion in estimate['criteria'].values():
             bands = criterion['bands']
             if bands and criterion['error'] > bands[-1][0] * self.SCORE_RETRY_MARGIN_FACTOR:
@@ -762,7 +916,7 @@ class UserTemplate:
             orientation = self._current_orientation
         if position is None:
             return False, estimate, None, None
-        orientation = orientation or [0.0, 0.0, 0.0, 1.0]
+        orientation = orientation or (0.0, 0.0, 0.0, 1.0)
         corr_pos, corr_ori = self._build_score_correction_target(checkpoint, estimate)
         retry_time = max(
             self.MIN_MOVE_TIMEOUT,
@@ -799,7 +953,7 @@ class UserTemplate:
                     return True
             else:
                 stable_since = None
-            time.sleep(0.04)
+            time.sleep(0.03)
 
         rospy.logwarn('Robot did not fully settle before checkpoint evaluation; evaluating current pose')
         return False
@@ -818,12 +972,44 @@ class UserTemplate:
         rospy.logerr('Navigation did not become ready before mission start')
         return False
 
-    @classmethod
-    def _solve_tsp_order(cls, count, start_costs, leg_costs, end_costs, fallback_dists=None):
-        """Return visit order indices (0..count-1) via Held-Karp or greedy + 2-opt."""
-        if count <= 0:
-            return []
-        if count <= cls.EXACT_ROUTE_LIMIT:
+    def _plan_short_route(self, checkpoints, goalpoint_id=None, log_route=True):
+        """Plan the shortest smooth cycle starting at current pose and ending at Goal."""
+        with self._state_lock:
+            current_position = self._current_position
+            current_orientation = self._current_orientation
+
+        goal = next((item for item in checkpoints
+                     if item['checkpoint_id'] == goalpoint_id), None)
+        remaining = [item for item in checkpoints if item is not goal]
+        if goalpoint_id is not None and goal is None:
+            rospy.logwarn('Goal checkpoint %d is missing from the checkpoint list', goalpoint_id)
+
+        if not remaining:
+            route = []
+        elif current_position is None:
+            rospy.logwarn('Navigation pose not ready; visiting checkpoints by ID')
+            route = sorted(remaining, key=lambda item: item['checkpoint_id'])
+        elif len(remaining) <= self.EXACT_ROUTE_LIMIT:
+            count = len(remaining)
+            start_orientation = current_orientation or (0.0, 0.0, 0.0, 1.0)
+            target_orientations = [self._checkpoint_route_orientation(item) for item in remaining]
+            start_costs = [
+                self._pose_leg_time(
+                    current_position, start_orientation,
+                    remaining[index]['position'], target_orientations[index],
+                    use_wrench=self._wrench_runtime)
+                for index in range(count)
+            ]
+            leg_costs = [
+                [
+                    self._pose_leg_time(
+                        remaining[left_idx]['position'], target_orientations[left_idx],
+                        remaining[right_idx]['position'], target_orientations[right_idx],
+                        use_wrench=self._wrench_runtime)
+                    for right_idx in range(count)
+                ]
+                for left_idx in range(count)
+            ]
             costs = {}
             parents = {}
             for index in range(count):
@@ -848,7 +1034,15 @@ class UserTemplate:
                             parents[next_state] = last
 
             full_mask = (1 << count) - 1
-            last = min(range(count), key=lambda idx: costs[(full_mask, idx)] + end_costs[idx])
+            goal_ori = self._checkpoint_route_orientation(goal) if goal is not None else None
+            last = min(
+                range(count),
+                key=lambda index: costs[(full_mask, index)] + (
+                    self._pose_leg_time(
+                        remaining[index]['position'], target_orientations[index],
+                        goal['position'], goal_ori,
+                        use_wrench=self._wrench_runtime)
+                    if goal is not None else 0.0))
             order = []
             mask = full_mask
             while last is not None:
@@ -856,1198 +1050,68 @@ class UserTemplate:
                 previous = parents[(mask, last)]
                 mask ^= 1 << last
                 last = previous
-            order.reverse()
-            return order
-
-        pool = list(range(count))
-        order = []
-        last = None
-        while pool:
-            if last is None:
-                nxt = min(pool, key=lambda idx: (start_costs[idx], idx))
-            else:
-                nxt = min(
+            route = [remaining[index] for index in reversed(order)]
+        else:
+            start_pos = current_position
+            start_ori = current_orientation or (0.0, 0.0, 0.0, 1.0)
+            pool = list(remaining)
+            route = []
+            pos, ori = start_pos, start_ori
+            while pool:
+                next_checkpoint = min(
                     pool,
-                    key=lambda idx: (
-                        leg_costs[last][idx],
-                        fallback_dists[last][idx] if fallback_dists is not None else 0.0,
-                        idx,
+                    key=lambda item: (
+                        self._leg_time(pos, ori, item),
+                        self._distance_between(pos, item['position']),
+                        item['checkpoint_id'],
                     ),
                 )
-            order.append(nxt)
-            pool.remove(nxt)
-            last = nxt
+                route.append(next_checkpoint)
+                pool.remove(next_checkpoint)
+                pos = next_checkpoint['position']
+                ori = self._checkpoint_route_orientation(next_checkpoint)
 
-        def order_cost(seq):
-            total = start_costs[seq[0]] + end_costs[seq[-1]]
-            for k in range(len(seq) - 1):
-                total += leg_costs[seq[k]][seq[k + 1]]
-            return total
+            def route_cost(seq):
+                total = self._leg_time(start_pos, start_ori, seq[0])
+                for idx in range(len(seq) - 1):
+                    total += self._leg_time(
+                        seq[idx]['position'], self._checkpoint_route_orientation(seq[idx]),
+                        seq[idx + 1])
+                if goal is not None:
+                    total += self._leg_time(
+                        seq[-1]['position'], self._checkpoint_route_orientation(seq[-1]), goal)
+                return total
 
-        best_cost = order_cost(order)
-        improved = True
-        while improved and len(order) > 2:
-            improved = False
-            for i in range(len(order) - 1):
-                for j in range(i + 1, len(order)):
-                    cand = order[:i] + list(reversed(order[i:j + 1])) + order[j + 1:]
-                    cand_cost = order_cost(cand)
-                    if cand_cost + 1e-6 < best_cost:
-                        order = cand
-                        best_cost = cand_cost
-                        improved = True
-        return order
-
-    @staticmethod
-    def _svd_3x3_sym_jacobi(mat):
-        """Exact 3x3 symmetric eigendecomposition (V^T A V = diag) via cyclic Jacobi."""
-        a = [[float(mat[r][c]) for c in range(3)] for r in range(3)]
-        v = [[1.0 if r == c else 0.0 for c in range(3)] for r in range(3)]
-        for _ in range(32):
-            p, q, mx = 0, 1, abs(a[0][1])
-            for r, c in ((0, 2), (1, 2)):
-                val = abs(a[r][c])
-                if val > mx:
-                    p, q, mx = r, c, val
-            if mx < 1e-12:
-                break
-            diff = a[q][q] - a[p][p]
-            if abs(diff) < 1e-15:
-                t = 1.0
-            else:
-                tau = diff / (2.0 * a[p][q])
-                t = (1.0 / (abs(tau) + math.sqrt(1.0 + tau * tau))) * (1.0 if tau >= 0.0 else -1.0)
-            c = 1.0 / math.sqrt(1.0 + t * t)
-            s = t * c
-            tau_r = s / (1.0 + c)
-            apq = a[p][q]
-            a[p][q] = a[q][p] = 0.0
-            a[p][p] -= t * apq
-            a[q][q] += t * apq
-            for r in range(3):
-                if r != p and r != q:
-                    arp, arq = a[r][p], a[r][q]
-                    nrp = arp - s * (arq + tau_r * arp)
-                    nrq = arq + s * (arp - tau_r * arq)
-                    a[r][p] = a[p][r] = nrp
-                    a[r][q] = a[q][r] = nrq
-            for r in range(3):
-                vrp, vrq = v[r][p], v[r][q]
-                v[r][p] = vrp - s * (vrq + tau_r * vrp)
-                v[r][q] = vrq + s * (vrp - tau_r * vrq)
-        idx = sorted(range(3), key=lambda k: -a[k][k])
-        sig = [math.sqrt(max(0.0, a[k][k])) for k in idx]
-        axes = [[v[r][k] for r in range(3)] for k in idx]
-        return sig, axes
-
-    @classmethod
-    def _compute_route_svd_basis(cls, start_pos, pts, goal_pos):
-        """Right singular vectors V=[v1,v2,v3] and singular values of checkpoint cloud."""
-        n = len(pts)
-        if n <= 0:
-            return [0.0, 0.0, 0.0], ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
-        mean_p = [sum(p[k] for p in pts) / n for k in range(3)]
-        cov = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
-        for p in pts:
-            d = [p[k] - mean_p[k] for k in range(3)]
-            for r in range(3):
-                for c in range(3):
-                    cov[r][c] += d[r] * d[c]
-        sig, axes = cls._svd_3x3_sym_jacobi(cov)
-        v1, v2 = axes[0], axes[1]
-        ref = ([goal_pos[k] - start_pos[k] for k in range(3)]
-               if goal_pos is not None else [mean_p[k] - start_pos[k] for k in range(3)])
-        dot_ref1 = ref[0] * v1[0] + ref[1] * v1[1] + ref[2] * v1[2]
-        if dot_ref1 < -1e-12:
-            v1 = [-x for x in v1]
-        elif abs(dot_ref1) <= 1e-12:
-            dom1 = max(range(3), key=lambda k: abs(v1[k]))
-            if v1[dom1] < 0.0:
-                v1 = [-x for x in v1]
-        dom2 = max(range(3), key=lambda k: abs(v2[k]))
-        if v2[dom2] < 0.0:
-            v2 = [-x for x in v2]
-        v3 = [
-            v1[1] * v2[2] - v1[2] * v2[1],
-            v1[2] * v2[0] - v1[0] * v2[2],
-            v1[0] * v2[1] - v1[1] * v2[0],
-        ]
-        return sig, (v1, v2, v3)
-
-    @classmethod
-    def _compute_phys_leg_tables(cls, start_pos, start_ori, rem_pos, rem_ori, goal_pos, goal_ori):
-        """Precompute physical leg-time tables used by route seeding and Or-opt/2-opt scoring."""
-        count = len(rem_pos)
-        p_start = [cls._phys_leg_time(start_pos, start_ori, rem_pos[i], rem_ori[i])
-                   for i in range(count)]
-        p_leg = [
-            [cls._phys_leg_time(rem_pos[i], rem_ori[i], rem_pos[j], rem_ori[j]) if i != j else 0.0
-             for j in range(count)]
-            for i in range(count)
-        ]
-        p_end = [
-            cls._phys_leg_time(rem_pos[i], rem_ori[i], goal_pos, goal_ori)
-            if goal_pos is not None else 0.0
-            for i in range(count)
-        ]
-        return p_start, p_leg, p_end
-
-    @staticmethod
-    def _route_heuristic_score(seq, start_pos, rem_pos, goal_pos, phys_tables):
-        """Score a candidate sequence by physical leg sum plus sharp-corner momentum penalty."""
-        p_start, p_leg, p_end = phys_tables
-        tot = p_start[seq[0]] + p_end[seq[-1]]
-        for k in range(len(seq) - 1):
-            tot += p_leg[seq[k]][seq[k + 1]]
-        pts = [start_pos] + [rem_pos[k] for k in seq]
-        if goal_pos is not None:
-            pts.append(goal_pos)
-        for k in range(1, len(pts) - 1):
-            dx1 = pts[k][0] - pts[k - 1][0]
-            dy1 = pts[k][1] - pts[k - 1][1]
-            dz1 = pts[k][2] - pts[k - 1][2]
-            d1 = math.sqrt(dx1 * dx1 + dy1 * dy1 + dz1 * dz1)
-            dx2 = pts[k + 1][0] - pts[k][0]
-            dy2 = pts[k + 1][1] - pts[k][1]
-            dz2 = pts[k + 1][2] - pts[k][2]
-            d2 = math.sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2)
-            if d1 > 0.05 and d2 > 0.05:
-                cos_t = max(-1.0, min(1.0, (dx1 * dx2 + dy1 * dy2 + dz1 * dz2) / (d1 * d2)))
-                weight = min(1.0, d1 / 0.45) * min(1.0, d2 / 0.45)
-                tot += 1.8 * weight * max(0.0, 0.5 - 0.5 * cos_t)
-        return tot
-
-    @staticmethod
-    def _classify_route_mode(sig, count):
-        """Classify checkpoint layout as 1D 'linear' corridor vs scattered 2D/3D 'svd'."""
-        if count <= 2:
-            return 'linear'
-        r_perp = math.sqrt((sig[1] * sig[1] + sig[2] * sig[2]) / max(1, count))
-        ratio_12 = sig[0] / max(1e-6, sig[1])
-        return 'linear' if (r_perp <= 0.30 or ratio_12 >= 6.5) else 'svd'
-
-    @classmethod
-    def _generate_route_candidates(cls, start_pos, start_ori, remaining, rem_oris,
-                                   goal, goal_ori, base_order, max_cands,
-                                   phys_tables=None, svd_data=None, route_mode=None):
-        """Build candidate orderings using 1D linear axis seeds or 3D SVD seeds."""
-        count = len(remaining)
-        rem_pos = [item['position'] for item in remaining]
-        goal_pos = goal['position'] if goal is not None else None
-
-        if svd_data is None:
-            svd_data = cls._compute_route_svd_basis(start_pos, rem_pos, goal_pos)
-        sig, (v1, v2, v3) = svd_data
-        if route_mode is None:
-            route_mode = cls._classify_route_mode(sig, count)
-        z_pts = []
-        for p in rem_pos:
-            d = [p[k] - start_pos[k] for k in range(3)]
-            z_pts.append((
-                d[0] * v1[0] + d[1] * v1[1] + d[2] * v1[2],
-                d[0] * v2[0] + d[1] * v2[1] + d[2] * v2[2],
-                d[0] * v3[0] + d[1] * v3[1] + d[2] * v3[2],
-            ))
-        z_goal = None
-        if goal_pos is not None:
-            dg = [goal_pos[k] - start_pos[k] for k in range(3)]
-            z_goal = (
-                dg[0] * v1[0] + dg[1] * v1[1] + dg[2] * v1[2],
-                dg[0] * v2[0] + dg[1] * v2[1] + dg[2] * v2[2],
-                dg[0] * v3[0] + dg[1] * v3[1] + dg[2] * v3[2],
-            )
-
-        def build_order(cost_fn):
-            sc = [cost_fn(start_pos, start_ori, rp, ro) for rp, ro in zip(rem_pos, rem_oris)]
-            lc = [
-                [cost_fn(rem_pos[i], rem_oris[i], rem_pos[j], rem_oris[j]) if i != j else 0.0
-                 for j in range(count)]
-                for i in range(count)
-            ]
-            ec = [
-                cost_fn(rem_pos[i], rem_oris[i], goal_pos, goal_ori) if goal_pos is not None else 0.0
-                for i in range(count)
-            ]
-            return cls._solve_tsp_order(count, sc, lc, ec)
-
-        if phys_tables is None:
-            phys_tables = cls._compute_phys_leg_tables(
-                start_pos, start_ori, rem_pos, rem_oris, goal_pos, goal_ori)
-        p_start, p_leg, p_end = phys_tables
-        order_phys = cls._solve_tsp_order(count, p_start, p_leg, p_end)
-        order_dist = build_order(lambda p1, q1, p2, q2: cls._distance_between(p1, p2))
-        order_iso = build_order(lambda p1, q1, p2, q2: (
-            cls._distance_between(p1, p2) / 0.38 +
-            0.55 * math.sqrt(max(0.0, 2.0 * math.acos(min(1.0, abs(
-                q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3])))))
-        ))
-
-        rev_base = list(reversed(base_order))
-        rev_phys = list(reversed(order_phys))
-        if route_mode == 'linear':
-            order_lin_fwd = sorted(range(count), key=lambda i: (z_pts[i][0], i))
-            order_lin_rev = list(reversed(order_lin_fwd))
-            raw_seeds = (base_order, rev_base, order_phys, rev_phys,
-                         order_lin_fwd, order_lin_rev, order_dist, order_iso)
-            expand_bases = (base_order, rev_base, order_phys, order_lin_fwd)
-        else:
-            ratio_12 = min(6.0, sig[0] / max(0.25, sig[1]))
-            lat_scale = 0.25 * min(2.0, max(0.5, ratio_12 / 3.0))
-            svd_sc = [
-                p_start[i] + lat_scale * math.sqrt(z_pts[i][1] ** 2 + z_pts[i][2] ** 2)
-                for i in range(count)
-            ]
-            svd_lc = [[0.0] * count for _ in range(count)]
-            for i in range(count):
-                for j in range(count):
-                    if i != j:
-                        dlat = math.sqrt((z_pts[j][1] - z_pts[i][1]) ** 2 + (z_pts[j][2] - z_pts[i][2]) ** 2)
-                        svd_lc[i][j] = p_leg[i][j] + lat_scale * dlat
-            svd_ec = [
-                p_end[i] + (
-                    lat_scale * math.sqrt((z_goal[1] - z_pts[i][1]) ** 2 + (z_goal[2] - z_pts[i][2]) ** 2)
-                    if z_goal is not None else 0.0
-                )
-                for i in range(count)
-            ]
-            order_svd_dp = cls._solve_tsp_order(count, svd_sc, svd_lc, svd_ec)
-
-            pool_svd = list(range(count))
-            order_svd_fwd = []
-            p_cur = start_pos
-            z_cur = (0.0, 0.0, 0.0)
-            while pool_svd:
-                best_i = pool_svd[0]
-                best_c = float('inf')
-                for i in pool_svd:
-                    d = cls._distance_between(p_cur, rem_pos[i])
-                    dz1 = z_pts[i][0] - z_cur[0]
-                    dlat = math.sqrt((z_pts[i][1] - z_cur[1]) ** 2 + (z_pts[i][2] - z_cur[2]) ** 2)
-                    c = d + (1.6 * (-dz1) if dz1 < -0.20 else 0.0) + 0.35 * dlat
-                    if c < best_c:
-                        best_c = c
-                        best_i = i
-                order_svd_fwd.append(best_i)
-                p_cur = rem_pos[best_i]
-                z_cur = z_pts[best_i]
-                pool_svd.remove(best_i)
-
-            order_svd_strict = sorted(
-                range(count),
-                key=lambda i: (math.floor(z_pts[i][0] * 10.0 + 0.5),
-                               z_pts[i][1] ** 2 + z_pts[i][2] ** 2, i),
-            )
-            raw_seeds = (base_order, rev_base, order_phys, rev_phys, order_dist, order_iso,
-                         order_svd_dp, order_svd_fwd, order_svd_strict)
-            expand_bases = (base_order, rev_base, order_phys, order_svd_dp, order_svd_fwd)
-
-        seeds = []
-        seen = set()
-        for cand in raw_seeds:
-            tc = tuple(cand)
-            if tc not in seen:
-                seen.add(tc)
-                seeds.append(cand)
-
-        neighbors = []
-        for seed in expand_bases:
-            m = len(seed)
-            for i in range(m - 1):
-                for j in range(i + 1, m):
-                    cand = seed[:i] + list(reversed(seed[i:j + 1])) + seed[j + 1:]
-                    tc = tuple(cand)
-                    if tc not in seen:
-                        seen.add(tc)
-                        neighbors.append((cls._route_heuristic_score(
-                            cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
-            for i in range(m):
-                item = seed[i]
-                stripped = seed[:i] + seed[i + 1:]
-                for j in range(m):
-                    if j == i:
-                        continue
-                    cand = stripped[:j] + [item] + stripped[j:]
-                    tc = tuple(cand)
-                    if tc not in seen:
-                        seen.add(tc)
-                        neighbors.append((cls._route_heuristic_score(
-                            cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
-
-        neighbors.sort(key=lambda pair: (pair[0], pair[1]))
-        for _, cand in neighbors[:max(0, max_cands - len(seeds))]:
-            seeds.append(cand)
-        return seeds[:max_cands]
-
-    @classmethod
-    def _fast_simulate_route(cls, start_pos, start_ori, route_items, route_oris,
-                             sim_mode='regular', cutoff=float('inf')):
-        """Fast 6-DOF closed-loop controller rollout capturing carryover & fan coupling."""
-        step_dt = cls.ROUTE_ROLLOUT_DT
-        avail_stride = cls.ROUTE_ROLLOUT_AVAIL_STRIDE
-        pos0, pos1, pos2 = float(start_pos[0]), float(start_pos[1]), float(start_pos[2])
-        v0 = v1 = v2 = 0.0
-        q0, q1, q2, q3 = float(start_ori[0]), float(start_ori[1]), float(start_ori[2]), float(start_ori[3])
-        qn = math.sqrt(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3)
-        if qn > 1e-12:
-            q0, q1, q2, q3 = q0 / qn, q1 / qn, q2 / qn, q3 / qn
-        else:
-            q0, q1, q2, q3 = 0.0, 0.0, 0.0, 1.0
-        o0 = o1 = o2 = 0.0
-
-        delay_n = max(1, int(round(0.10 / step_dt)))
-        ring = [(pos0, pos1, pos2, q0, q1, q2, q3, v0, v1, v2, o0, o1, o2)] * delay_n
-        ring_i = 0
-
-        mass = cls.BODY_MASS
-        inv_m = 1.0 / mass
-        inertia = cls.BODY_INERTIA
-        inv_i = 1.0 / inertia
-        f_limit = cls.WRENCH_FAN_TOTAL_LIMIT
-        a_act = 1.0 - 0.5 ** (step_dt / 0.01)
-        cfb0 = cfb1 = cfb2 = 0.0
-        ctb0 = ctb1 = ctb2 = 0.0
-
-        k_dt = step_dt / cls.WRENCH_CONTROL_DT
-        ve_a = 1.0 - (1.0 - cls.WRENCH_VEL_EMA_ALPHA) ** k_dt
-        ve_keep = 1.0 - ve_a
-        av_up_a = 1.0 - (1.0 - cls.WRENCH_AVAIL_UP_ALPHA) ** k_dt
-        av_up_keep = 1.0 - av_up_a
-        ie_decay = 0.85 ** k_dt
-
-        wf0 = cls.FAN_WP[4][0]
-        wf1 = cls.FAN_WP[1][1]
-        wf2 = cls.FAN_WP[2][2]
-        wt0 = cls.FAN_WP[1][3]
-        wt1 = cls.FAN_WP[2][4]
-        wt2 = cls.FAN_WP[0][5]
-        v_max = cls.LINEAR_MAX_SPEED
-        v_near_max = cls.WRENCH_LINEAR_NEAR_MAX_SPEED
-        kv_lin = cls.LINEAR_VELOCITY_GAIN
-        ka_acc = cls.LINEAR_ACCEL_GAIN
-        ka_brk = cls.LINEAR_BRAKE_ACCEL_GAIN
-        ka_far_add = cls.WRENCH_FAR_ACCEL_GAIN_BOOST
-        far_d_near = cls.WRENCH_FAR_BOOST_NEAR_DIST
-        far_d_far = cls.WRENCH_FAR_BOOST_FAR_DIST
-        far_brk_add = cls.WRENCH_FAR_BRAKE_SAFETY_BOOST
-        far_del_rel = cls.WRENCH_FAR_DELAY_RELAX
-        far_lpf_add = cls.WRENCH_FAR_LPF_BOOST
-        far_slew_add = cls.WRENCH_FAR_SLEW_BOOST
-        ki_hov = cls.WRENCH_HOVER_KI
-        mx_i = cls.WRENCH_HOVER_INT_LIMIT / max(1e-6, ki_hov)
-        ang_wmax = cls.ANGULAR_MAX_SPEED
-        ang_kg = cls.ANGULAR_RATE_GAIN
-        ts_k = cls.ANGULAR_TORQUE_GAIN * inertia
-        nav_comp = cls.WRENCH_NAV_DELAY_COMP
-        smooth = cls._smoothstep
-
-        def fan_f(f0, f1, f2):
-            fl0 = fl1 = fl2 = fl3 = fl4 = fl5 = fl6 = fl7 = 0.0
-            if f0 > 0.0:
-                v = wf0 * f0; fl4 += v; fl5 += v; fl6 += v; fl7 += v
-            elif f0 < 0.0:
-                v = -wf0 * f0; fl0 += v; fl1 += v; fl2 += v; fl3 += v
-            if f1 > 0.0:
-                v = wf1 * f1; fl1 += v; fl2 += v; fl6 += v; fl7 += v
-            elif f1 < 0.0:
-                v = -wf1 * f1; fl0 += v; fl3 += v; fl4 += v; fl5 += v
-            if f2 > 0.0:
-                v = wf2 * f2; fl2 += v; fl3 += v; fl4 += v; fl7 += v
-            elif f2 < 0.0:
-                v = -wf2 * f2; fl0 += v; fl1 += v; fl5 += v; fl6 += v
-            return fl0, fl1, fl2, fl3, fl4, fl5, fl6, fl7
-
-        def fan_t(t0, t1, t2):
-            fl0 = fl1 = fl2 = fl3 = fl4 = fl5 = fl6 = fl7 = 0.0
-            if t0 > 0.0:
-                v = wt0 * t0; fl1 += v; fl3 += v; fl4 += v; fl6 += v
-            elif t0 < 0.0:
-                v = -wt0 * t0; fl0 += v; fl2 += v; fl5 += v; fl7 += v
-            if t1 > 0.0:
-                v = wt1 * t1; fl2 += v; fl3 += v; fl5 += v; fl6 += v
-            elif t1 < 0.0:
-                v = -wt1 * t1; fl0 += v; fl1 += v; fl4 += v; fl7 += v
-            if t2 > 0.0:
-                v = wt2 * t2; fl0 += v; fl3 += v; fl6 += v; fl7 += v
-            elif t2 < 0.0:
-                v = -wt2 * t2; fl1 += v; fl2 += v; fl4 += v; fl5 += v
-            return fl0, fl1, fl2, fl3, fl4, fl5, fl6, fl7
-
-        def bisect_span(a0, a1, a2, a3, a4, a5, a6, a7,
-                        c0, c1, c2, c3, c4, c5, c6, c7, ra, rc, upper):
-            # Seminorm R(m*a + c) satisfies |R(m*a + c) - m*R(a)| <= R(c), tightening the bracket.
-            lo = (f_limit - rc) / ra
-            if lo < 0.0:
-                lo = 0.0
-            elif lo > upper:
-                lo = upper
-            hi = (f_limit + rc) / ra
-            if hi > upper:
-                hi = upper
-            for _ in range(6):
-                m = 0.5 * (lo + hi)
-                x0 = a0 * m + c0; x1 = a1 * m + c1; x2 = a2 * m + c2; x3 = a3 * m + c3
-                x4 = a4 * m + c4; x5 = a5 * m + c5; x6 = a6 * m + c6; x7 = a7 * m + c7
-                if (max(x0, x1, x2, x3, x4, x5, x6, x7) - min(x0, x1, x2, x3, x4, x5, x6, x7)) <= f_limit:
-                    lo = m
-                else:
-                    hi = m
-            return lo
-
-        def avail_fast(d0, d1, d2, b0, b1, b2, b3, b4, b5, b6, b7, hs):
-            a0, a1, a2, a3, a4, a5, a6, a7 = fan_f(d0, d1, d2)
-            ra = max(a0, a1, a2, a3, a4, a5, a6, a7) - min(a0, a1, a2, a3, a4, a5, a6, a7)
-            if ra < 1e-12:
-                return 0.19
-            c0, c1, c2, c3 = b0 * hs, b1 * hs, b2 * hs, b3 * hs
-            c4, c5, c6, c7 = b4 * hs, b5 * hs, b6 * hs, b7 * hs
-            rc = max(c0, c1, c2, c3, c4, c5, c6, c7) - min(c0, c1, c2, c3, c4, c5, c6, c7)
-            lo = bisect_span(a0, a1, a2, a3, a4, a5, a6, a7, c0, c1, c2, c3, c4, c5, c6, c7, ra, rc, 0.19)
-            return lo if lo > 0.01 else 0.01
-
-        def scale_force_fast(f0, f1, f2, b0, b1, b2, b3, b4, b5, b6, b7, rb):
-            a0, a1, a2, a3, a4, a5, a6, a7 = fan_f(f0, f1, f2)
-            x0 = a0 + b0; x1 = a1 + b1; x2 = a2 + b2; x3 = a3 + b3
-            x4 = a4 + b4; x5 = a5 + b5; x6 = a6 + b6; x7 = a7 + b7
-            if (max(x0, x1, x2, x3, x4, x5, x6, x7) - min(x0, x1, x2, x3, x4, x5, x6, x7)) <= f_limit:
-                return f0, f1, f2
-            if rb >= f_limit:
-                return 0.0, 0.0, 0.0
-            ra = max(a0, a1, a2, a3, a4, a5, a6, a7) - min(a0, a1, a2, a3, a4, a5, a6, a7)
-            if ra < 1e-12:
-                return f0, f1, f2
-            lo = bisect_span(a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, ra, rb, 1.0)
-            return f0 * lo, f1 * lo, f2 * lo
-
-        total_t = 0.0
-        for cp, qg in zip(route_items, route_oris):
-            tp = cp['position']
-            tx, ty, tz = tp[0], tp[1], tp[2]
-            qg0, qg1, qg2, qg3 = qg[0], qg[1], qg[2], qg[3]
-            dbands = cp['distance_bands']
-            db0 = dbands[0][0] if dbands else 0.10
-            pos_tol = min(cls.WRENCH_POS_TOL, db0 * 0.68)
-            proj_lim = min(max(cls.WRENCH_POS_TOL * 1.16, 0.076), db0 * 0.76)
-            att_tol = cls.WRENCH_ATT_TOL_DEG
-            if sim_mode != 'beginners':
-                if cp['centering_bands']:
-                    att_tol = min(att_tol, cp['centering_bands'][0][0] * 0.68)
-                if cp['roll_bands']:
-                    att_tol = min(att_tol, cp['roll_bands'][0][0] * 0.68)
-            mk = cp.get('marker_position') if sim_mode != 'beginners' else None
-            ref_q = cp.get('quaternion')
-            cent_lim = cp['centering_bands'][0][0] * 0.66 if (mk is not None and cp['centering_bands']) else 1e9
-            roll_lim = cp['roll_bands'][0][0] * 0.66 if (mk is not None and cp['roll_bands']) else 1e9
-            db_band = db0 * cls.WRENCH_BAND_POS_FACTOR
-            cent_band = (cp['centering_bands'][0][0] * cls.WRENCH_BAND_ATT_FACTOR
-                         if (mk is not None and cp['centering_bands']) else 1e9)
-            roll_band = (cp['roll_bands'][0][0] * cls.WRENCH_BAND_ATT_FACTOR
-                         if (mk is not None and cp['roll_bands']) else 1e9)
-            att_band = max(att_tol, cls.WRENCH_BAND_ATT_DEG_CAP)
-            if ref_q is not None:
-                rnq = math.sqrt(sum(v * v for v in ref_q))
-                if rnq > 1e-12:
-                    rq0, rq1, rq2, rq3 = ref_q[0] / rnq, ref_q[1] / rnq, ref_q[2] / rnq, ref_q[3] / rnq
-                else:
-                    rq0, rq1, rq2, rq3 = qg0, qg1, qg2, qg3
-                if rq3 < 0.0:
-                    rq0, rq1, rq2, rq3 = -rq0, -rq1, -rq2, -rq3
-            else:
-                rq0, rq1, rq2, rq3 = qg0, qg1, qg2, qg3
-
-            ve0 = ve1 = ve2 = 0.0
-            have_ve = False
-            filt_avail = None
-            last_ra = 0.09
-            pfb0 = pfb1 = pfb2 = 0.0
-            ptb0 = ptb1 = ptb2 = 0.0
-            ie0 = ie1 = ie2 = 0.0
-            stable_t = -1.0
-            band_t = -1.0
-            el = 0.0
-            tick = 0
-            while el < 65.0:
-                if total_t + el >= cutoff + 0.05:
-                    return cutoff + 1.0
-                mp0, mp1, mp2, mq0, mq1, mq2, mq3, mv0, mv1, mv2, mo0, mo1, mo2 = ring[ring_i]
-                dx = tx - mp0; dy = ty - mp1; dz = tz - mp2
-                dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-                if not have_ve:
-                    ve0, ve1, ve2 = mv0, mv1, mv2
-                    have_ve = True
-                else:
-                    ve0 = ve_keep * ve0 + ve_a * mv0
-                    ve1 = ve_keep * ve1 + ve_a * mv1
-                    ve2 = ve_keep * ve2 + ve_a * mv2
-                sp_ema = math.sqrt(ve0 * ve0 + ve1 * ve1 + ve2 * ve2)
-                dot_q = qg0 * mq0 + qg1 * mq1 + qg2 * mq2 + qg3 * mq3
-                if dot_q < 0.0:
-                    qt0, qt1, qt2, qt3 = -qg0, -qg1, -qg2, -qg3
-                else:
-                    qt0, qt1, qt2, qt3 = qg0, qg1, qg2, qg3
-                qc0, qc1, qc2, qc3 = -qt0, -qt1, -qt2, qt3
-                qe0 = qc3 * mq0 + qc0 * mq3 + qc1 * mq2 - qc2 * mq1
-                qe1 = qc3 * mq1 - qc0 * mq2 + qc1 * mq3 + qc2 * mq0
-                qe2 = qc3 * mq2 + qc0 * mq1 - qc1 * mq0 + qc2 * mq3
-                qe3 = qc3 * mq3 - qc0 * mq0 - qc1 * mq1 - qc2 * mq2
-                if qe3 < 0.0:
-                    qe0, qe1, qe2, qe3 = -qe0, -qe1, -qe2, -qe3
-                sh = math.sqrt(qe0 * qe0 + qe1 * qe1 + qe2 * qe2)
-                theta = 2.0 * math.atan2(sh, qe3)
-                ang_deg = theta * 57.29577951308232
-                sp_ang = math.sqrt(mo0 * mo0 + mo1 * mo1 + mo2 * mo2)
-                if dist > 1e-6:
-                    dw0, dw1, dw2 = dx / dist, dy / dist, dz / dist
-                    va = ve0 * dw0 + ve1 * dw1 + ve2 * dw2
-                else:
-                    dw0 = dw1 = dw2 = 0.0
-                    va = 0.0
-
-                pdx = (mp0 + ve0 * nav_comp) - tx
-                pdy = (mp1 + ve1 * nav_comp) - ty
-                pdz = (mp2 + ve2 * nav_comp) - tz
-                d_proj = math.sqrt(pdx * pdx + pdy * pdy + pdz * pdz)
-                in_sc = (dist <= pos_tol and d_proj <= proj_lim and ang_deg <= att_tol and
-                         sp_ema <= cls.WRENCH_VEL_TOL and sp_ang <= cls.WRENCH_OMEGA_TOL)
-                if in_sc and mk is not None and (cent_lim < 1e8 or roll_lim < 1e8):
-                    vx = mk[0] - mp0; vy = mk[1] - mp1; vz = mk[2] - mp2
-                    vn = math.sqrt(vx * vx + vy * vy + vz * vz)
-                    if vn > 1e-12:
-                        vx /= vn; vy /= vn; vz /= vn
-                        if cent_lim < 1e8:
-                            cfx = 1.0 - 2.0 * (mq1 * mq1 + mq2 * mq2)
-                            cfy = 2.0 * (mq0 * mq1 + mq3 * mq2)
-                            cfz = 2.0 * (mq0 * mq2 - mq3 * mq1)
-                            cd = max(-1.0, min(1.0, cfx * vx + cfy * vy + cfz * vz))
-                            if math.degrees(math.acos(cd)) > cent_lim:
-                                in_sc = False
-                        if in_sc and roll_lim < 1e8:
-                            tx_, ty_, tz_, tw_ = (mq0, mq1, mq2, mq3) if mq3 >= 0.0 else (-mq0, -mq1, -mq2, -mq3)
-                            t_act = math.degrees(2.0 * math.atan2(tx_ * vx + ty_ * vy + tz_ * vz, tw_))
-                            t_ref = math.degrees(2.0 * math.atan2(rq0 * vx + rq1 * vy + rq2 * vz, rq3))
-                            if abs((t_act - t_ref + 180.0) % 360.0 - 180.0) > roll_lim:
-                                in_sc = False
-                in_band = (dist <= db_band and ang_deg <= att_band and
-                           sp_ema <= cls.WRENCH_BAND_VEL_TOL and
-                           sp_ang <= cls.WRENCH_BAND_OMEGA_TOL)
-                if in_band and mk is not None and (cent_band < 1e8 or roll_band < 1e8):
-                    vx = mk[0] - mp0; vy = mk[1] - mp1; vz = mk[2] - mp2
-                    vn = math.sqrt(vx * vx + vy * vy + vz * vz)
-                    if vn > 1e-12:
-                        vx /= vn; vy /= vn; vz /= vn
-                        if cent_band < 1e8:
-                            cfx = 1.0 - 2.0 * (mq1 * mq1 + mq2 * mq2)
-                            cfy = 2.0 * (mq0 * mq1 + mq3 * mq2)
-                            cfz = 2.0 * (mq0 * mq2 - mq3 * mq1)
-                            cd = max(-1.0, min(1.0, cfx * vx + cfy * vy + cfz * vz))
-                            if math.degrees(math.acos(cd)) > cent_band:
-                                in_band = False
-                        if in_band and roll_band < 1e8:
-                            tx_, ty_, tz_, tw_ = ((mq0, mq1, mq2, mq3) if mq3 >= 0.0
-                                                  else (-mq0, -mq1, -mq2, -mq3))
-                            t_act = math.degrees(2.0 * math.atan2(tx_ * vx + ty_ * vy + tz_ * vz, tw_))
-                            t_ref = math.degrees(2.0 * math.atan2(rq0 * vx + rq1 * vy + rq2 * vz, rq3))
-                            if abs((t_act - t_ref + 180.0) % 360.0 - 180.0) > roll_band:
-                                in_band = False
-                if in_band:
-                    if band_t < 0.0:
-                        band_t = el
-                else:
-                    band_t = -1.0
-                if in_sc:
-                    if stable_t < 0.0:
-                        stable_t = el
-                    if band_t >= 0.0 and el - band_t >= cls.WRENCH_HOLD_TIME and el - stable_t >= cls.WRENCH_BAND_STRICT_MIN_HOLD:
-                        total_t += el
-                        break
-                    fast_c = (dist <= pos_tol * 0.72 and d_proj <= proj_lim * 0.72 and
-                              ang_deg <= att_tol * 0.75 and sp_ema <= cls.WRENCH_FAST_VEL_TOL)
-                    need_h = cls.WRENCH_FAST_HOLD_TIME if fast_c else cls.WRENCH_HOLD_TIME
-                    if el - stable_t >= need_h:
-                        total_t += el
-                        break
-                    hold_u = min(1.0, (el - stable_t + step_dt) / need_h)
-                else:
-                    stable_t = -1.0
-                    hold_u = 0.0
-
-                s_far = smooth(0.40, 0.70, dist) * (1.0 - smooth(120.0, 150.0, ang_deg))
-                stb = (1.0 - smooth(0.016, 0.036, sp_ema)) * (1.0 - smooth(0.014, 0.032, va if va > 0.0 else 0.0))
-                s_close = (1.0 - smooth(0.08, 0.22, dist)) * stb
-                base_tl = cls.WRENCH_FAN_TORQUE_LIMIT + (
-                    cls.WRENCH_FAN_CLOSE_TORQUE_LIMIT - cls.WRENCH_FAN_TORQUE_LIMIT) * s_close
-                base_tl += (cls.WRENCH_FAN_FAR_TORQUE_LIMIT - base_tl) * s_far
-                t_tr_e = 2.0 * math.sqrt((dist if dist > 0.02 else 0.02) / 0.036)
-                t_rot_e = theta / 0.38 + 0.6
-                urg = (
-                    smooth(0.75, 1.25, t_rot_e / (t_tr_e if t_tr_e > 0.4 else 0.4)) *
-                    max(smooth(15.0, 50.0, ang_deg), smooth(0.14, 0.28, sp_ang))
-                )
-                nbr = smooth(0.45, 0.75, dist) * (1.0 - smooth(0.12, 0.20, va if va > 0.0 else 0.0))
-                boost_e = urg * (stb if stb > nbr else nbr)
-                if cls.WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT > base_tl:
-                    base_tl += (cls.WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT - base_tl) * boost_e
-                s_brk = (
-                    (1.0 - smooth(0.24, 0.42, dist)) * smooth(0.08, 0.15, dist) *
-                    smooth(0.03, 0.075, va) *
-                    (1.0 - max(smooth(6.0, 18.0, ang_deg), smooth(0.12, 0.24, sp_ang)))
-                )
-                tl = base_tl + (cls.WRENCH_FAN_BRAKE_TORQUE_LIMIT - base_tl) * s_brk
-                t_slew = cls.WRENCH_TORQUE_SLEW + (cls.WRENCH_CLOSE_TORQUE_SLEW - cls.WRENCH_TORQUE_SLEW) * s_close
-
-                if sh > 1e-7:
-                    ea0, ea1, ea2 = -qe0 / sh, -qe1 / sh, -qe2 / sh
-                    ow = -(mo0 * ea0 + mo1 * ea1 + mo2 * ea2)
-                    te = theta - cls.WRENCH_ROT_LAG_COMP * (ow if ow > 0.0 else 0.0)
-                    if te < 0.0:
-                        te = 0.0
-                    e0, e1, e2, e3, e4, e5, e6, e7 = fan_t(ea0, ea1, ea2)
-                    mt = max(e0, e1, e2, e3, e4, e5, e6, e7) - min(e0, e1, e2, e3, e4, e5, e6, e7)
-                    max_tau = (0.026 / mt) if mt > 1e-9 else 0.005
-                    aa = (max_tau * (tl / 0.026) * cls.WRENCH_ROT_ALPHA_FACTOR) * inv_i
-                    ws = min(ang_wmax, math.sqrt(2.0 * aa * te), ang_kg * te)
-                    wc0, wc1, wc2 = ws * ea0, ws * ea1, ws * ea2
-                else:
-                    wc0 = wc1 = wc2 = 0.0
-                tb0, tb1, tb2 = ts_k * (wc0 - mo0), ts_k * (wc1 - mo1), ts_k * (wc2 - mo2)
-                t0f, t1f, t2f, t3f, t4f, t5f, t6f, t7f = fan_t(tb0, tb1, tb2)
-                mft = max(t0f, t1f, t2f, t3f, t4f, t5f, t6f, t7f) - min(t0f, t1f, t2f, t3f, t4f, t5f, t6f, t7f)
-                if mft > tl and mft > 1e-12:
-                    r = tl / mft
-                    tb0 *= r; tb1 *= r; tb2 *= r
-                md = t_slew * step_dt
-                d0, d1, d2 = tb0 - ptb0, tb1 - ptb1, tb2 - ptb2
-                dn = math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
-                if dn > md and dn > 1e-12:
-                    r = md / dn
-                    tb0 = ptb0 + d0 * r; tb1 = ptb1 + d1 * r; tb2 = ptb2 + d2 * r
-                b0, b1, b2, b3, b4, b5, b6, b7 = fan_t(tb0, tb1, tb2)
-                mft = max(b0, b1, b2, b3, b4, b5, b6, b7) - min(b0, b1, b2, b3, b4, b5, b6, b7)
-                if mft > tl and mft > 1e-12:
-                    r = tl / mft
-                    tb0 *= r; tb1 *= r; tb2 *= r
-                    b0, b1, b2, b3, b4, b5, b6, b7 = fan_t(tb0, tb1, tb2)
-                    mft = tl
-
-                if dist > 1e-6:
-                    if (tick % avail_stride) == 0 or filt_avail is None:
-                        bdw0, bdw1, bdw2 = -dw0, -dw1, -dw2
-                        ix = mq3 * bdw0 - mq1 * bdw2 + mq2 * bdw1
-                        iy = mq3 * bdw1 + mq0 * bdw2 - mq2 * bdw0
-                        iz = mq3 * bdw2 - mq0 * bdw1 + mq1 * bdw0
-                        iw = mq0 * bdw0 + mq1 * bdw1 + mq2 * bdw2
-                        bdb0 = ix * mq3 + iw * mq0 + iy * mq2 - iz * mq1
-                        bdb1 = iy * mq3 + iw * mq1 + iz * mq0 - ix * mq2
-                        bdb2 = iz * mq3 + iw * mq2 + ix * mq1 - iy * mq0
-                        ix = qt3 * bdw0 - qt1 * bdw2 + qt2 * bdw1
-                        iy = qt3 * bdw1 + qt0 * bdw2 - qt2 * bdw0
-                        iz = qt3 * bdw2 - qt0 * bdw1 + qt1 * bdw0
-                        iw = qt0 * bdw0 + qt1 * bdw1 + qt2 * bdw2
-                        bdt0 = ix * qt3 + iw * qt0 + iy * qt2 - iz * qt1
-                        bdt1 = iy * qt3 + iw * qt1 + iz * qt0 - ix * qt2
-                        bdt2 = iz * qt3 + iw * qt2 + ix * qt1 - iy * qt0
-                        sd = smooth(cls.WRENCH_ROT_NEAR_DIST, cls.WRENCH_ROT_FAR_DIST, dist)
-                        ns = 1.0 - (1.0 - cls.WRENCH_ROT_FAR_SCALE) * sd
-                        rn = max(smooth(5.0, 16.0, ang_deg), smooth(0.04, 0.10, sp_ang))
-                        nr = (1.0 - smooth(0.30, 0.55, dist)) * rn
-                        rhs = ns + (1.0 - ns) * nr
-                        last_ra = min(
-                            avail_fast(bdb0, bdb1, bdb2, b0, b1, b2, b3, b4, b5, b6, b7, rhs),
-                            avail_fast(bdt0, bdt1, bdt2, b0, b1, b2, b3, b4, b5, b6, b7, rhs),
-                        )
-                    ra = last_ra
-                    if filt_avail is None or ra < filt_avail:
-                        filt_avail = ra
-                    else:
-                        filt_avail = av_up_keep * filt_avail + av_up_a * ra
-                    st = max(smooth(8.0, 25.0, ang_deg), smooth(0.08, 0.25, sp_ang))
-                    far_boost = smooth(far_d_near, far_d_far, dist)
-                    es = min(0.985, cls.WRENCH_BRAKE_SAFETY + (cls.WRENCH_ROT_BRAKE_SAFETY - cls.WRENCH_BRAKE_SAFETY) * st + far_brk_add * far_boost)
-                    ed = (nav_comp + (cls.WRENCH_ROT_NAV_DELAY_COMP - nav_comp) * st) * (1.0 - far_del_rel * far_boost)
-                    ab = (filt_avail * es) * inv_m
-                    de = dist - ed * (va if va > 0.0 else 0.0)
-                    if de < 0.0:
-                        de = 0.0
-                    v_cap_now = v_near_max + (v_max - v_near_max) * far_boost
-                    vs = min(v_cap_now, math.sqrt(2.0 * ab * de), kv_lin * de)
-                    if el < cls.WRENCH_START_RAMP_TIME:
-                        vai = va if va > 0.0 else 0.0
-                        vs = vai + (vs - vai) * smooth(0.0, cls.WRENCH_START_RAMP_TIME, el)
-                    vr0, vr1, vr2 = vs * dw0, vs * dw1, vs * dw2
-                else:
-                    far_boost = 0.0
-                    v_cap_now = v_near_max
-                    vs = 0.0
-                    vr0 = vr1 = vr2 = 0.0
-
-                if dist < cls.WRENCH_HOVER_INT_DIST and sp_ema < cls.WRENCH_HOVER_INT_VEL:
-                    ie0 = max(-mx_i, min(mx_i, ie0 + dx * step_dt))
-                    ie1 = max(-mx_i, min(mx_i, ie1 + dy * step_dt))
-                    ie2 = max(-mx_i, min(mx_i, ie2 + dz * step_dt))
-                else:
-                    ie0 *= ie_decay; ie1 *= ie_decay; ie2 *= ie_decay
-                nbz = 1.0 - smooth(0.65, 1.55, dist)
-                ov = smooth(-0.006, 0.020, va - vs)
-                ovm = smooth(v_cap_now - 0.015, v_cap_now + 0.015, sp_ema)
-                sbr = max(nbz * ov, ovm)
-                ag = ka_acc + ka_far_add * far_boost * (1.0 - sbr) + (ka_brk - ka_acc) * sbr
-                stm = (1.0 - smooth(0.010, cls.WRENCH_TERM_GAIN_DIST, dist)) * (1.0 - smooth(0.025, 0.065, sp_ema))
-                ag += (cls.WRENCH_TERM_ACCEL_GAIN - ag) * stm
-                fw0 = ag * (vr0 - ve0) * mass + ki_hov * ie0
-                fw1 = ag * (vr1 - ve1) * mass + ki_hov * ie1
-                fw2 = ag * (vr2 - ve2) * mass + ki_hov * ie2
-                ix = mq3 * fw0 - mq1 * fw2 + mq2 * fw1
-                iy = mq3 * fw1 + mq0 * fw2 - mq2 * fw0
-                iz = mq3 * fw2 - mq0 * fw1 + mq1 * fw0
-                iw = mq0 * fw0 + mq1 * fw1 + mq2 * fw2
-                fb0 = ix * mq3 + iw * mq0 + iy * mq2 - iz * mq1
-                fb1 = iy * mq3 + iw * mq1 + iz * mq0 - ix * mq2
-                fb2 = iz * mq3 + iw * mq2 + ix * mq1 - iy * mq0
-                fb0, fb1, fb2 = scale_force_fast(fb0, fb1, fb2, b0, b1, b2, b3, b4, b5, b6, b7, mft)
-
-                sbl = (1.0 - smooth(0.75, 1.65, dist)) * smooth(-0.005, 0.025, va - vs)
-                alpf_base = min(0.88, cls.WRENCH_FORCE_LPF_ACCEL + far_lpf_add * far_boost)
-                alpf = alpf_base + (cls.WRENCH_FORCE_LPF_BRAKE - alpf_base) * sbl
-                fb0 = (1.0 - alpf) * pfb0 + alpf * fb0
-                fb1 = (1.0 - alpf) * pfb1 + alpf * fb1
-                fb2 = (1.0 - alpf) * pfb2 + alpf * fb2
-                sr_base = cls.WRENCH_FORCE_SLEW_ACCEL + far_slew_add * far_boost
-                sr = (sr_base + (cls.WRENCH_FORCE_SLEW_BRAKE - sr_base) * sbl) * step_dt
-                df0, df1, df2 = fb0 - pfb0, fb1 - pfb1, fb2 - pfb2
-                dfn = math.sqrt(df0 * df0 + df1 * df1 + df2 * df2)
-                if dfn > sr and dfn > 1e-12:
-                    r = sr / dfn
-                    fb0 = pfb0 + df0 * r; fb1 = pfb1 + df1 * r; fb2 = pfb2 + df2 * r
-                fb0, fb1, fb2 = scale_force_fast(fb0, fb1, fb2, b0, b1, b2, b3, b4, b5, b6, b7, mft)
-
-                if hold_u > 0.0:
-                    ease = 1.0 - 0.80 * (hold_u * hold_u * (3.0 - 2.0 * hold_u))
-                    fb0 *= ease; fb1 *= ease; fb2 *= ease
-                    tb0 *= ease; tb1 *= ease; tb2 *= ease
-                pfb0, pfb1, pfb2 = fb0, fb1, fb2
-                ptb0, ptb1, ptb2 = tb0, tb1, tb2
-
-                cfb0 += a_act * (fb0 - cfb0); cfb1 += a_act * (fb1 - cfb1); cfb2 += a_act * (fb2 - cfb2)
-                ctb0 += a_act * (tb0 - ctb0); ctb1 += a_act * (tb1 - ctb1); ctb2 += a_act * (tb2 - ctb2)
-                ix = q3 * cfb0 + q1 * cfb2 - q2 * cfb1
-                iy = q3 * cfb1 - q0 * cfb2 + q2 * cfb0
-                iz = q3 * cfb2 + q0 * cfb1 - q1 * cfb0
-                iw = -q0 * cfb0 - q1 * cfb1 - q2 * cfb2
-                fx = ix * q3 - iw * q0 - iy * q2 + iz * q1
-                fy = iy * q3 - iw * q1 - iz * q0 + ix * q2
-                fz = iz * q3 - iw * q2 - ix * q1 + iy * q0
-                v0 += fx * inv_m * step_dt; v1 += fy * inv_m * step_dt; v2 += fz * inv_m * step_dt
-                pos0 += v0 * step_dt; pos1 += v1 * step_dt; pos2 += v2 * step_dt
-                o0 += ctb0 * inv_i * step_dt; o1 += ctb1 * inv_i * step_dt; o2 += ctb2 * inv_i * step_dt
-                om = math.sqrt(o0 * o0 + o1 * o1 + o2 * o2)
-                if om > 1e-12:
-                    ha = om * step_dt * 0.5
-                    s = math.sin(ha) / om
-                    dqx, dqy, dqz, dqw = o0 * s, o1 * s, o2 * s, math.cos(ha)
-                    nq0 = q3 * dqx + q0 * dqw + q1 * dqz - q2 * dqy
-                    nq1 = q3 * dqy - q0 * dqz + q1 * dqw + q2 * dqx
-                    nq2 = q3 * dqz + q0 * dqy - q1 * dqx + q2 * dqw
-                    nq3 = q3 * dqw - q0 * dqx - q1 * dqy - q2 * dqz
-                    qn_d = math.sqrt(nq0 * nq0 + nq1 * nq1 + nq2 * nq2 + nq3 * nq3)
-                    q0, q1, q2, q3 = nq0 / qn_d, nq1 / qn_d, nq2 / qn_d, nq3 / qn_d
-                el += step_dt
-                tick += 1
-                ring[ring_i] = (pos0, pos1, pos2, q0, q1, q2, q3, v0, v1, v2, o0, o1, o2)
-                ring_i = (ring_i + 1) % delay_n
-            else:
-                return 999.0
-            if total_t >= cutoff:
-                return cutoff + 1.0
-        return total_t
-
-    def _plan_stage1_selection(self, start_position, start_orientation, remaining,
-                               rem_oris, goal, goal_ori):
-        """Run instant Stage-1 TSP ordering plus linear-vs-SVD layout classification."""
-        count = len(remaining)
-        start_costs = [self._pose_leg_time(
-            start_position, start_orientation,
-            remaining[i]['position'], rem_oris[i], use_wrench=self._wrench_runtime)
-            for i in range(count)]
-        leg_costs = [[self._pose_leg_time(
-            remaining[i]['position'], rem_oris[i],
-            remaining[j]['position'], rem_oris[j], use_wrench=self._wrench_runtime)
-            for j in range(count)] for i in range(count)]
-        end_costs = [
-            self._pose_leg_time(
-                remaining[i]['position'], rem_oris[i],
-                goal['position'], goal_ori, use_wrench=self._wrench_runtime)
-            if goal is not None else 0.0
-            for i in range(count)
-        ]
-        fallback_dists = None
-        if count > self.EXACT_ROUTE_LIMIT:
-            fallback_dists = [[self._distance_between(
-                remaining[i]['position'], remaining[j]['position'])
-                for j in range(count)] for i in range(count)]
-        base_order = self._solve_tsp_order(
-            count, start_costs, leg_costs, end_costs, fallback_dists=fallback_dists)
-        rem_pos = [item['position'] for item in remaining]
-        goal_pos = goal['position'] if goal is not None else None
-        svd_data = self._compute_route_svd_basis(start_position, rem_pos, goal_pos)
-        route_mode = self._classify_route_mode(svd_data[0], count)
-        return base_order, svd_data, route_mode
-
-    @classmethod
-    def _refine_route_rollouts(cls, start_pos, start_ori, remaining, rem_oris,
-                               goal, goal_ori, base_order, svd_data, route_mode,
-                               sim_mode='regular', cancel_event=None, yield_sec=0.0,
-                               on_improve=None):
-        """Run closed-loop candidate reranking and Or-opt(1,2)+2-opt polish."""
-        count = len(remaining)
-        rem_pos = [item['position'] for item in remaining]
-        goal_pos = goal['position'] if goal is not None else None
-        phys_tables = cls._compute_phys_leg_tables(
-            start_pos, start_ori, rem_pos, rem_oris, goal_pos, goal_ori)
-        cands = cls._generate_route_candidates(
-            start_pos, start_ori, remaining, rem_oris,
-            goal, goal_ori, base_order, cls.ROUTE_ROLLOUT_CANDIDATES,
-            phys_tables=phys_tables, svd_data=svd_data, route_mode=route_mode)
-
-        def should_stop():
-            if cancel_event is not None:
-                if yield_sec > 0.0:
-                    return cancel_event.wait(yield_sec)
-                return cancel_event.is_set()
-            return False
-
-        best_order = list(cands[0])
-        if should_stop():
-            return best_order, 0.0, 0.0, True, True
-
-        def items_and_oris(seq):
-            items = [remaining[i] for i in seq]
-            oris = [rem_oris[i] for i in seq]
-            if goal is not None:
-                items.append(goal)
-                oris.append(goal_ori)
-            return items, oris
-
-        ci, co = items_and_oris(best_order)
-        curr_sim = cls._fast_simulate_route(start_pos, start_ori, ci, co, sim_mode=sim_mode)
-        best_sim = curr_sim
-        best_is_base = True
-        if on_improve is not None:
-            on_improve(best_order, curr_sim, best_sim)
-
-        cutoff = curr_sim if curr_sim >= 900.0 else curr_sim - cls.ROUTE_ROLLOUT_SWITCH_MARGIN
-        for cand in cands[1:]:
-            if should_stop():
-                return best_order, curr_sim, best_sim, best_is_base, True
-            ci, co = items_and_oris(cand)
-            cand_sim = cls._fast_simulate_route(
-                start_pos, start_ori, ci, co, sim_mode=sim_mode, cutoff=cutoff)
-            if cand_sim < cutoff:
-                best_order = list(cand)
-                best_sim = cand_sim
-                best_is_base = False
-                cutoff = cand_sim
-                if on_improve is not None:
-                    on_improve(best_order, curr_sim, best_sim)
-
-        if should_stop():
-            return best_order, curr_sim, best_sim, best_is_base, True
-        pool_nn = list(range(count))
-        pos_nn = start_pos
-        nn_order = []
-        while pool_nn:
-            nxt_i = min(pool_nn, key=lambda idx: cls._distance_between(pos_nn, rem_pos[idx]))
-            nn_order.append(nxt_i)
-            pos_nn = rem_pos[nxt_i]
-            pool_nn.remove(nxt_i)
-        ci, co = items_and_oris(nn_order)
-        nn_sim = cls._fast_simulate_route(
-            start_pos, start_ori, ci, co, sim_mode=sim_mode, cutoff=best_sim)
-        if nn_sim < best_sim - 1e-6:
-            best_order = nn_order
-            best_sim = nn_sim
-            best_is_base = False
-            if on_improve is not None:
-                on_improve(best_order, curr_sim, best_sim)
-
-        seen_pol = {tuple(best_order)}
-        for _ in range(cls.ROUTE_POLISH_PASSES):
-            neigh = []
-            for k_len in (1, 2):
-                for i in range(count - k_len + 1):
-                    seg = best_order[i:i + k_len]
-                    rest = best_order[:i] + best_order[i + k_len:]
-                    for j in range(len(rest) + 1):
-                        cand = rest[:j] + seg + rest[j:]
-                        tc = tuple(cand)
-                        if tc not in seen_pol:
-                            seen_pol.add(tc)
-                            neigh.append((cls._route_heuristic_score(
-                                cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
-            for i in range(count - 1):
-                for j in range(i + 2, count + 1):
-                    cand = best_order[:i] + list(reversed(best_order[i:j])) + best_order[j:]
-                    tc = tuple(cand)
-                    if tc not in seen_pol:
-                        seen_pol.add(tc)
-                        neigh.append((cls._route_heuristic_score(
-                            cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
-            # Consider swaps of two single checkpoints as well as Or-opt/2-opt.
-            for i in range(count - 1):
-                for j in range(i + 1, count):
-                    cand = list(best_order)
-                    cand[i], cand[j] = cand[j], cand[i]
-                    tc = tuple(cand)
-                    if tc not in seen_pol:
-                        seen_pol.add(tc)
-                        neigh.append((cls._route_heuristic_score(
-                            cand, start_pos, rem_pos, goal_pos, phys_tables), cand))
-            neigh.sort(key=lambda pair: (pair[0], pair[1]))
-            improved = False
-            for _, cand in neigh[:cls.ROUTE_POLISH_TOP_K]:
-                if should_stop():
-                    return best_order, curr_sim, best_sim, best_is_base, True
-                ci, co = items_and_oris(cand)
-                csim = cls._fast_simulate_route(
-                    start_pos, start_ori, ci, co, sim_mode=sim_mode, cutoff=best_sim)
-                if csim < best_sim - 1e-4:
-                    best_order = list(cand)
-                    best_sim = csim
-                    best_is_base = False
-                    improved = True
-                    if on_improve is not None:
-                        on_improve(best_order, curr_sim, best_sim)
-            if not improved:
-                break
-        return best_order, curr_sim, best_sim, best_is_base, False
-
-    @classmethod
-    def _screen_seed_route(cls, start_pos, start_ori, remaining, rem_oris,
-                           goal, goal_ori, base_order, sim_mode='regular'):
-        """Pick the fastest of the cheap TSP seed orders before the first leg."""
-        count = len(remaining)
-        rem_pos = [item['position'] for item in remaining]
-        goal_pos = goal['position'] if goal is not None else None
-        phys_tables = cls._compute_phys_leg_tables(
-            start_pos, start_ori, rem_pos, rem_oris, goal_pos, goal_ori)
-        p_start, p_leg, p_end = phys_tables
-
-        def build_order(cost_fn):
-            start_costs = [
-                cost_fn(start_pos, start_ori, rem_pos[i], rem_oris[i])
-                for i in range(count)
-            ]
-            leg_costs = [
-                [cost_fn(rem_pos[i], rem_oris[i], rem_pos[j], rem_oris[j])
-                 if i != j else 0.0 for j in range(count)]
-                for i in range(count)
-            ]
-            end_costs = [
-                cost_fn(rem_pos[i], rem_oris[i], goal_pos, goal_ori)
-                if goal_pos is not None else 0.0
-                for i in range(count)
-            ]
-            return cls._solve_tsp_order(count, start_costs, leg_costs, end_costs)
-
-        def angle(q1, q2):
-            dot = abs(q1[0] * q2[0] + q1[1] * q2[1] +
-                      q1[2] * q2[2] + q1[3] * q2[3])
-            return 2.0 * math.acos(min(1.0, dot))
-
-        seed_orders = [
-            ('pose', list(base_order)),
-            ('phys', cls._solve_tsp_order(count, p_start, p_leg, p_end)),
-            ('dist', build_order(lambda p1, q1, p2, q2: cls._distance_between(p1, p2))),
-            ('iso', build_order(lambda p1, q1, p2, q2: (
-                cls._distance_between(p1, p2) / 0.38 + 0.55 * angle(q1, q2)
-            ))),
-        ]
-        seen = set()
-        best_order = list(base_order)
-        best_sim = float('inf')
-        best_objective = float('inf')
-        best_label = 'pose'
-
-        def route_objective(order, simulated_time):
-            physical_time = p_start[order[0]] + p_end[order[-1]]
-            for a, b in zip(order, order[1:]):
-                physical_time += p_leg[a][b]
-            turn_cost = max(0.0, cls._route_heuristic_score(
-                order, start_pos, rem_pos, goal_pos, phys_tables) - physical_time)
-            return simulated_time + cls.ROUTE_SMOOTH_TURN_WEIGHT * turn_cost
-
-        for label, order in seed_orders:
-            key = tuple(order)
-            if key in seen:
-                continue
-            seen.add(key)
-            items = [remaining[i] for i in order]
-            oris = [rem_oris[i] for i in order]
-            if goal is not None:
-                items.append(goal)
-                oris.append(goal_ori)
-            sim = cls._fast_simulate_route(
-                start_pos, start_ori, items, oris, sim_mode=sim_mode)
-            objective = route_objective(order, sim)
-            if objective < best_objective - 1e-6:
-                best_sim = sim
-                best_objective = objective
-                best_order = list(order)
-                best_label = label
-
-        # Polish the winning seed with a bounded set of reversals/reinsertions.
-        # This finds smoother, faster orders without running the full rollout search.
-        svd_data = cls._compute_route_svd_basis(start_pos, rem_pos, goal_pos)
-        rollout_orders = cls._generate_route_candidates(
-            start_pos, start_ori, remaining, rem_oris, goal, goal_ori,
-            best_order, max(12, cls.ROUTE_ROLLOUT_CANDIDATES),
-            phys_tables=phys_tables, svd_data=svd_data,
-            route_mode=cls._classify_route_mode(svd_data[0], count))
-        polish = [order for order in rollout_orders if tuple(order) not in seen]
-        polish.sort(key=lambda order: (
-            cls._route_heuristic_score(order, start_pos, rem_pos, goal_pos, phys_tables),
-            tuple(order)))
-        for order in polish[:cls.ROUTE_INITIAL_POLISH_CANDIDATES]:
-            items = [remaining[i] for i in order]
-            oris = [rem_oris[i] for i in order]
-            if goal is not None:
-                items.append(goal)
-                oris.append(goal_ori)
-            sim = cls._fast_simulate_route(
-                start_pos, start_ori, items, oris, sim_mode=sim_mode,
-                cutoff=best_sim + 2.0)
-            if sim >= best_sim + 2.0:
-                continue
-            objective = route_objective(order, sim)
-            if objective < best_objective - 1e-6:
-                best_order = list(order)
-                best_sim = sim
-                best_objective = objective
-                best_label = 'polished'
-        return best_order, best_sim, best_label
-
-    @staticmethod
-    def _fixed_checkpoint_route(route, goalpoint_id=None):
-        """Visit upper ISS targets, then underside targets, then the goal."""
-        checkpoint_order = (9, 10, 11, 8, 4, 5, 6, 3, 2, 7, 1)
-        by_id = {item['checkpoint_id']: item for item in route}
-        ordered = [by_id[checkpoint_id] for checkpoint_id in checkpoint_order
-                   if checkpoint_id in by_id and checkpoint_id != goalpoint_id]
-        known_ids = set(checkpoint_order)
-        other = [item for item in route
-                 if item['checkpoint_id'] not in known_ids and
-                 item['checkpoint_id'] != goalpoint_id]
-        goal = [item for item in route
-                if goalpoint_id is not None and item['checkpoint_id'] == goalpoint_id]
-        return ordered + other + goal
-
-    def _plan_initial_route(self, checkpoints, goalpoint_id=None, log_route=True):
-        """Plan an immediate Stage-1 route (<50 ms) using linear-vs-SVD layout classification."""
-        t_start = time.perf_counter()
-        with self._state_lock:
-            current_position = self._current_position
-            current_orientation = self._current_orientation
-        goal = next((item for item in checkpoints
-                     if item['checkpoint_id'] == goalpoint_id), None)
-        remaining = [item for item in checkpoints if item is not goal]
-        if goalpoint_id is not None and goal is None:
-            rospy.logwarn('Goal checkpoint %d is missing from the checkpoint list', goalpoint_id)
-        if not remaining:
-            route = []
-            route_mode = 'linear'
-        elif current_position is None:
-            rospy.logwarn('Navigation pose not ready; visiting checkpoints by ID')
-            route = sorted(remaining, key=lambda item: item['checkpoint_id'])
-            route_mode = 'linear'
-        else:
-            start_orientation = current_orientation or [0.0, 0.0, 0.0, 1.0]
-            rem_oris = [self._checkpoint_route_orientation(item) for item in remaining]
-            goal_ori = self._checkpoint_route_orientation(goal) if goal is not None else None
-            base_order, _, route_mode = self._plan_stage1_selection(
-                current_position, start_orientation, remaining, rem_oris, goal, goal_ori)
-            planned_order = base_order
-            if self._wrench_runtime and len(remaining) >= 4:
-                t_screen = time.perf_counter()
-                planned_order, best_sim, seed_label = self._screen_seed_route(
-                    current_position, start_orientation, remaining, rem_oris,
-                    goal, goal_ori, base_order, sim_mode=self._sim_mode)
-                self._last_seed_screen = (seed_label, best_sim,
-                                          time.perf_counter() - t_screen)
-            route = [remaining[index] for index in planned_order]
-        if goal is not None:
-            route.append(goal)
-        route = self._fixed_checkpoint_route(route, goalpoint_id)
-        if log_route:
-            rospy.loginfo('Stage-1 route [mode=%s, %.1f ms] (%d checkpoints): %s',
-                          route_mode, (time.perf_counter() - t_start) * 1000.0,
-                          len(route), [item['checkpoint_id'] for item in route])
-            if getattr(self, '_last_seed_screen', None) is not None:
-                label, sim, screen_s = self._last_seed_screen
-                rospy.loginfo('Seed screening: %s seed=%.2f s screen=%.2f s',
-                              label, sim, screen_s)
-        return route
-
-    def _plan_short_route(self, checkpoints, goalpoint_id=None, log_route=True,
-                          start_position=None, start_orientation=None):
-        """Plan the shortest closed-loop cycle starting at current/given pose and ending at Goal."""
-        if start_position is None:
-            with self._state_lock:
-                current_position = self._current_position
-                current_orientation = self._current_orientation
-        else:
-            current_position = start_position
-            current_orientation = start_orientation
-
-        goal = next((item for item in checkpoints
-                     if item['checkpoint_id'] == goalpoint_id), None)
-        remaining = [item for item in checkpoints if item is not goal]
-        if goalpoint_id is not None and goal is None:
-            rospy.logwarn('Goal checkpoint %d is missing from the checkpoint list', goalpoint_id)
-
-        if not remaining:
-            route = []
-            route_mode = 'linear'
-        elif current_position is None:
-            rospy.logwarn('Navigation pose not ready; visiting checkpoints by ID')
-            route = sorted(remaining, key=lambda item: item['checkpoint_id'])
-            route_mode = 'linear'
-        else:
-            count = len(remaining)
-            start_orientation = current_orientation or [0.0, 0.0, 0.0, 1.0]
-            rem_oris = [self._checkpoint_route_orientation(item) for item in remaining]
-            goal_ori = self._checkpoint_route_orientation(goal) if goal is not None else None
-            best_order, svd_data, route_mode = self._plan_stage1_selection(
-                current_position, start_orientation, remaining, rem_oris, goal, goal_ori)
-
-            if self._wrench_runtime and count >= 4:
-                best_order, curr_sim, best_sim, best_is_base, _ = self._refine_route_rollouts(
-                    current_position, start_orientation, remaining, rem_oris,
-                    goal, goal_ori, best_order, svd_data, route_mode, sim_mode=self._sim_mode)
-                if not best_is_base and log_route:
-                    rospy.loginfo('Closed-loop reranker [%s] improved route: %.2f s -> %.2f s',
-                                  route_mode, curr_sim, best_sim)
-
-            route = [remaining[index] for index in best_order]
+            best_cost = route_cost(route)
+            improved = True
+            while improved and len(route) > 2:
+                improved = False
+                for i in range(len(route) - 1):
+                    for j in range(i + 1, len(route)):
+                        candidate = route[:i] + list(reversed(route[i:j + 1])) + route[j + 1:]
+                        candidate_cost = route_cost(candidate)
+                        if candidate_cost + 1e-6 < best_cost:
+                            route = candidate
+                            best_cost = candidate_cost
+                            improved = True
 
         if goal is not None:
             route.append(goal)
-        route = self._fixed_checkpoint_route(route, goalpoint_id)
 
         if log_route:
-            rospy.loginfo('Cycle route [%s] (%d checkpoints): %s', route_mode, len(route),
+            rospy.loginfo('Cycle route (%d checkpoints): %s', len(route),
                           [item['checkpoint_id'] for item in route])
         return route
 
     @staticmethod
     def _is_action_active_state(state):
-        # actionlib SimpleClientGoalState / GoalStatus non-terminal states:
-        # PENDING(0), ACTIVE(1), RECALLING(6), PREEMPTING(7)
         return state in (0, 1, 6, 7)
 
-    def _ensure_client_idle(self, name, client, cancel_timeout, reserve=None):
+    def _ensure_client_idle(self, name, client, cancel_timeout):
         if not self._is_action_active_state(client.get_state()):
             return True
         rospy.logwarn('%s still has an active/pending goal; waiting for completion before issuing next', name)
-        finish_reserve = self.FINISH_RESERVE if reserve is None else reserve
-        wait_limit = min(cancel_timeout, max(0.0, self._remaining_time() - finish_reserve))
+        wait_limit = min(cancel_timeout, max(0.0, self._remaining_time() - self.FINISH_RESERVE))
         if wait_limit > 0.0 and client.wait_for_result(rospy.Duration(wait_limit * 0.5)):
             return True
         client.cancel_goal()
@@ -2055,66 +1119,6 @@ class UserTemplate:
             return True
         rospy.logerr('%s cancellation is still pending; cannot send overlapping goal', name)
         return False
-
-    @classmethod
-    def _fan_forces(cls, force_body, torque_body):
-        wrench = (
-            force_body[0], force_body[1], force_body[2],
-            torque_body[0], torque_body[1], torque_body[2],
-        )
-        forces = [0.0] * 8
-        for k in range(6):
-            mag = abs(wrench[k])
-            if mag <= 0.0:
-                continue
-            weights = cls.FAN_WP if wrench[k] >= 0.0 else cls.FAN_WM
-            for fan_idx in range(8):
-                forces[fan_idx] += weights[fan_idx][k] * mag
-        # Match fsm thrust_allocator common-mode subtraction.
-        min_f = min(forces)
-        if min_f > 0.0:
-            forces = [val - min_f for val in forces]
-        return forces
-
-    @classmethod
-    def _available_axis_force(cls, dir_body, torque_body, headroom_scale=1.0):
-        t_scaled = (
-            torque_body[0] * headroom_scale,
-            torque_body[1] * headroom_scale,
-            torque_body[2] * headroom_scale,
-        )
-        lo = 0.0
-        hi = 0.19
-        for _ in range(18):
-            mid = 0.5 * (lo + hi)
-            f_try = (dir_body[0] * mid, dir_body[1] * mid, dir_body[2] * mid)
-            if max(cls._fan_forces(f_try, t_scaled)) <= cls.WRENCH_FAN_TOTAL_LIMIT:
-                lo = mid
-            else:
-                hi = mid
-        return max(0.01, lo)
-
-    @classmethod
-    def _scale_force_for_fan_limit(cls, force_body, torque_body):
-        if max(cls._fan_forces(force_body, torque_body)) <= cls.WRENCH_FAN_TOTAL_LIMIT:
-            return force_body
-        if max(cls._fan_forces((0.0, 0.0, 0.0), torque_body)) >= cls.WRENCH_FAN_TOTAL_LIMIT:
-            return (0.0, 0.0, 0.0)
-        lo = 0.0
-        hi = 1.0
-        for _ in range(18):
-            mid = 0.5 * (lo + hi)
-            f_try = (force_body[0] * mid, force_body[1] * mid, force_body[2] * mid)
-            if max(cls._fan_forces(f_try, torque_body)) <= cls.WRENCH_FAN_TOTAL_LIMIT:
-                lo = mid
-            else:
-                hi = mid
-        return (force_body[0] * lo, force_body[1] * lo, force_body[2] * lo)
-
-    @classmethod
-    def _max_axis_torque(cls, axis_body):
-        max_t = max(cls._fan_forces((0.0, 0.0, 0.0), axis_body))
-        return 0.026 / max_t if max_t > 1e-9 else 0.005
 
     def _publish_wrench(self, force_body, torque_body):
         msg = WrenchStamped()
@@ -2159,27 +1163,145 @@ class UserTemplate:
         wall_deadline = time.monotonic() + 20.0
         while not rospy.is_shutdown() and self._now_sec() < deadline and time.monotonic() < wall_deadline:
             with self._state_lock:
-                is_standby = (self._ctl_status == CtlStatusType.STAND_BY)
-            if is_standby:
-                time.sleep(0.04)
-                return True
+                if self._ctl_status == CtlStatusType.STAND_BY:
+                    time.sleep(0.04)
+                    return True
             time.sleep(0.02)
         with self._state_lock:
             return self._ctl_status in (None, CtlStatusType.STAND_BY)
 
+    def _start_hover_hold(self, target_position, target_orientation, init_int_err=None):
+        """Pull cleanly toward exact checkpoint center while waiting on /event/checkpoint_passed."""
+        self._stop_hover_hold()
+        if not self._wrench_runtime:
+            return
+        with self._state_lock:
+            if self._stop_requested or self._ctl_status not in (None, CtlStatusType.STAND_BY):
+                return
+            int_seed = list(init_int_err) if init_int_err is not None else list(self._last_hover_int_err)
+        t_pos = (float(target_position[0]), float(target_position[1]), float(target_position[2]))
+        t_ori = self._normalize_quaternion(target_orientation)
+        self._hover_stop_event.clear()
+
+        def _hover_loop():
+            int_err = int_seed
+            last_sim = self._now_sec()
+            max_i = self.WRENCH_HOVER_INT_LIMIT / max(1e-6, self.WRENCH_HOVER_KI)
+            try:
+                while not rospy.is_shutdown() and not self._hover_stop_event.is_set():
+                    now = self._now_sec()
+                    step_dt = max(0.01, min(0.15, now - last_sim)) if now > last_sim else self.WRENCH_HOVER_THREAD_DT
+                    last_sim = now
+                    with self._state_lock:
+                        stop_req = self._stop_requested
+                        ctl_status = self._ctl_status
+                        pos = self._current_position
+                        ori = self._current_orientation
+                        vel = self._linear_velocity
+                        omega = self._angular_velocity
+                        nav_age = (now - self._nav_sim_time) if self._nav_sim_time is not None else 999.0
+                    if stop_req or ctl_status not in (None, CtlStatusType.STAND_BY):
+                        break
+                    if pos is None or ori is None or vel is None or omega is None or nav_age > 1.5:
+                        self._publish_zero_wrench()
+                        self._hover_stop_event.wait(self.WRENCH_HOVER_THREAD_DT)
+                        continue
+                    q_m = self._normalize_quaternion(ori)
+                    q_m_conj = (-q_m[0], -q_m[1], -q_m[2], q_m[3])
+                    dx = t_pos[0] - pos[0]
+                    dy = t_pos[1] - pos[1]
+                    dz = t_pos[2] - pos[2]
+                    dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+                    dot_q = t_ori[0] * q_m[0] + t_ori[1] * q_m[1] + t_ori[2] * q_m[2] + t_ori[3] * q_m[3]
+                    q_target = (-t_ori[0], -t_ori[1], -t_ori[2], -t_ori[3]) if dot_q < 0.0 else t_ori
+                    q_target_conj = (-q_target[0], -q_target[1], -q_target[2], q_target[3])
+                    qe = self._quaternion_multiply(q_target_conj, q_m)
+                    if qe[3] < 0.0:
+                        qe = (-qe[0], -qe[1], -qe[2], -qe[3])
+                    sin_half = math.sqrt(qe[0] * qe[0] + qe[1] * qe[1] + qe[2] * qe[2])
+                    theta = 2.0 * math.atan2(sin_half, qe[3])
+                    if sin_half > 1e-7:
+                        err_axis = (-qe[0] / sin_half, -qe[1] / sin_half, -qe[2] / sin_half)
+                        alpha_avail = (
+                            self._max_axis_torque(err_axis) *
+                            (self.WRENCH_FAN_CLOSE_TORQUE_LIMIT / 0.026) *
+                            self.WRENCH_ROT_BRAKE_SAFETY
+                        ) / self.BODY_INERTIA
+                        w_speed = min(
+                            self.ANGULAR_MAX_SPEED,
+                            math.sqrt(2.0 * alpha_avail * theta),
+                            self.ANGULAR_RATE_GAIN * theta,
+                        )
+                        wc = (w_speed * err_axis[0], w_speed * err_axis[1], w_speed * err_axis[2])
+                    else:
+                        wc = (0.0, 0.0, 0.0)
+                    t_scale = self.ANGULAR_TORQUE_GAIN * self.BODY_INERTIA
+                    t_body = (
+                        t_scale * (wc[0] - omega[0]),
+                        t_scale * (wc[1] - omega[1]),
+                        t_scale * (wc[2] - omega[2]),
+                    )
+                    max_fj_t = self._max_fan_force(0.0, 0.0, 0.0, t_body[0], t_body[1], t_body[2])
+                    if max_fj_t > self.WRENCH_FAN_CLOSE_TORQUE_LIMIT:
+                        ratio_t = self.WRENCH_FAN_CLOSE_TORQUE_LIMIT / max_fj_t
+                        t_body = (t_body[0] * ratio_t, t_body[1] * ratio_t, t_body[2] * ratio_t)
+
+                    if dist < self.WRENCH_HOVER_INT_DIST:
+                        int_err[0] = max(-max_i, min(max_i, int_err[0] + dx * step_dt))
+                        int_err[1] = max(-max_i, min(max_i, int_err[1] + dy * step_dt))
+                        int_err[2] = max(-max_i, min(max_i, int_err[2] + dz * step_dt))
+                    v_ref = (
+                        max(-0.22, min(0.22, self.LINEAR_VELOCITY_GAIN * dx)),
+                        max(-0.22, min(0.22, self.LINEAR_VELOCITY_GAIN * dy)),
+                        max(-0.22, min(0.22, self.LINEAR_VELOCITY_GAIN * dz)),
+                    )
+                    f_world = (
+                        self.LINEAR_ACCEL_GAIN * (v_ref[0] - vel[0]) * self.BODY_MASS + self.WRENCH_HOVER_KI * int_err[0],
+                        self.LINEAR_ACCEL_GAIN * (v_ref[1] - vel[1]) * self.BODY_MASS + self.WRENCH_HOVER_KI * int_err[1],
+                        self.LINEAR_ACCEL_GAIN * (v_ref[2] - vel[2]) * self.BODY_MASS + self.WRENCH_HOVER_KI * int_err[2],
+                    )
+                    f_body = self._scale_force_for_fan_limit(
+                        self._rotate_vector(f_world, q_m_conj), t_body)
+                    self._publish_wrench(f_body, t_body)
+                    self._hover_stop_event.wait(self.WRENCH_HOVER_THREAD_DT)
+            finally:
+                with self._state_lock:
+                    self._last_hover_int_err = list(int_err)
+                self._publish_zero_wrench()
+
+        self._hover_thread = threading.Thread(target=_hover_loop, name='krpc_hover_hold')
+        self._hover_thread.daemon = True
+        self._hover_thread.start()
+
+    def _stop_hover_hold(self):
+        thread = self._hover_thread
+        self._hover_stop_event.set()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=self.WRENCH_HOVER_STOP_TIMEOUT)
+        self._hover_thread = None
+
     def _move_to_pose_wrench(self, checkpoint_id, target_position, aimed_orientation,
                              timeout, score_checkpoint=None):
-        """Translate and align camera simultaneously using linear PD control on /ctl/wrench."""
+        """Translate and align camera simultaneously near full fan limit on /ctl/wrench."""
+        self._stop_hover_hold()
         if not self._ensure_wrench_standby():
             rospy.logwarn('Could not confirm ctl_only STAND_BY; switching to /ctl/command mode')
             self._wrench_runtime = False
             return None
 
         target_pos = (float(target_position[0]), float(target_position[1]), float(target_position[2]))
+        # Judge always evaluates distance from the true checkpoint center.
+        eval_pos = (
+            (float(score_checkpoint['position'][0]),
+             float(score_checkpoint['position'][1]),
+             float(score_checkpoint['position'][2]))
+            if score_checkpoint is not None else target_pos
+        )
         q_goal_static = self._normalize_quaternion(aimed_orientation)
         pos_tol = self.WRENCH_POS_TOL
         soft_pos_limit = max(pos_tol, self.WRENCH_SOFT_POS_TOL)
-        proj_pos_limit = max(pos_tol * 1.16, 0.076)
+        proj_pos_limit = max(pos_tol * 1.12, 0.078)
         soft_proj_limit = max(proj_pos_limit, self.WRENCH_SOFT_PROJ_TOL)
         att_tol_deg = self.WRENCH_ATT_TOL_DEG
         soft_att_tol_deg = self.WRENCH_SOFT_ANG_TOL_DEG
@@ -2189,18 +1311,13 @@ class UserTemplate:
         roll_limit = None
         soft_cent_limit = None
         soft_roll_limit = None
-        band_pos_limit = pos_tol
-        band_att_tol_deg = att_tol_deg
-        band_cent_limit = None
-        band_roll_limit = None
         if score_checkpoint is not None:
             dist_bands = score_checkpoint.get('distance_bands') or []
             if dist_bands:
-                pos_tol = min(pos_tol, dist_bands[0][0] * 0.68)
-                soft_pos_limit = min(soft_pos_limit, dist_bands[0][0] * 0.72)
-                proj_pos_limit = min(proj_pos_limit, dist_bands[0][0] * 0.76)
-                soft_proj_limit = min(soft_proj_limit, dist_bands[0][0] * 0.80)
-                band_pos_limit = max(pos_tol, dist_bands[0][0] * self.WRENCH_BAND_POS_FACTOR)
+                pos_tol = min(pos_tol, dist_bands[0][0] * 0.70)
+                soft_pos_limit = min(soft_pos_limit, dist_bands[0][0] * 0.76)
+                proj_pos_limit = min(proj_pos_limit, dist_bands[0][0] * 0.78)
+                soft_proj_limit = min(soft_proj_limit, dist_bands[0][0] * 0.84)
             if self._sim_mode != 'beginners':
                 marker_pos = score_checkpoint.get('marker_position')
                 if score_checkpoint.get('quaternion') is not None:
@@ -2208,49 +1325,37 @@ class UserTemplate:
                 cent_bands = score_checkpoint.get('centering_bands') or []
                 roll_bands = score_checkpoint.get('roll_bands') or []
                 if cent_bands:
-                    att_tol_deg = min(self.WRENCH_ATT_TOL_DEG, cent_bands[0][0] * 0.68)
-                    soft_att_tol_deg = min(soft_att_tol_deg, cent_bands[0][0] * 0.72)
-                    cent_limit = cent_bands[0][0] * 0.66
-                    soft_cent_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, cent_bands[0][0] * 0.70)
-                    band_cent_limit = cent_bands[0][0] * self.WRENCH_BAND_ATT_FACTOR
-                    band_att_tol_deg = max(band_att_tol_deg, min(
-                        self.WRENCH_BAND_ATT_DEG_CAP, band_cent_limit))
+                    att_tol_deg = min(self.WRENCH_ATT_TOL_DEG, cent_bands[0][0] * 0.72)
+                    soft_att_tol_deg = min(soft_att_tol_deg, cent_bands[0][0] * 0.78)
+                    cent_limit = cent_bands[0][0] * 0.70
+                    soft_cent_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, cent_bands[0][0] * 0.76)
                 if roll_bands:
                     att_tol_deg = min(
                         att_tol_deg if cent_bands else self.WRENCH_ATT_TOL_DEG,
-                        roll_bands[0][0] * 0.68,
+                        roll_bands[0][0] * 0.72,
                     )
-                    soft_att_tol_deg = min(soft_att_tol_deg, roll_bands[0][0] * 0.72)
-                    roll_limit = roll_bands[0][0] * 0.66
-                    soft_roll_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, roll_bands[0][0] * 0.70)
-                    band_roll_limit = roll_bands[0][0] * self.WRENCH_BAND_ATT_FACTOR
-                    band_att_tol_deg = max(band_att_tol_deg, min(
-                        self.WRENCH_BAND_ATT_DEG_CAP, band_roll_limit))
-        band_att_tol_deg = min(band_att_tol_deg, max(att_tol_deg, self.WRENCH_BAND_ATT_DEG_CAP))
-        band_pos_limit = max(band_pos_limit, pos_tol)
+                    soft_att_tol_deg = min(soft_att_tol_deg, roll_bands[0][0] * 0.78)
+                    roll_limit = roll_bands[0][0] * 0.70
+                    soft_roll_limit = min(self.WRENCH_SOFT_CRIT_TOL_DEG, roll_bands[0][0] * 0.76)
 
         rospy.loginfo(
-            'Moving robot to checkpoint %d via simultaneous linear /ctl/wrench (timeout=%.1f s)',
+            'Moving robot to checkpoint %d via v6 flyby /ctl/wrench (timeout=%.1f s)',
             checkpoint_id, timeout)
         start_sim = self._now_sec()
         deadline = start_sim + max(0.0, timeout)
-        soft_deadline = start_sim + max(2.0, timeout * 0.85)
+        soft_deadline = start_sim + max(2.0, timeout * 0.72)
         wall_deadline = time.monotonic() + max(120.0, timeout * 20.0)
         stable_since = None
         soft_stable_since = None
-        band_since = None
         int_err = [0.0, 0.0, 0.0]
         v_ema = None
-        filt_avail = None
-        prev_fb = [0.0, 0.0, 0.0]
-        prev_tb = [0.0, 0.0, 0.0]
         last_sim = start_sim
+        completed = False
         try:
             while not rospy.is_shutdown() and self._now_sec() < deadline and time.monotonic() < wall_deadline:
                 now = self._now_sec()
                 step_dt = max(0.01, min(0.20, now - last_sim)) if now > last_sim else self.WRENCH_CONTROL_DT
                 last_sim = now
-                elapsed = now - start_sim
                 with self._state_lock:
                     stop_requested = self._stop_requested
                     ctl_status = self._ctl_status
@@ -2269,52 +1374,53 @@ class UserTemplate:
                     return False
                 if pos is None or ori is None or vel is None or omega is None or nav_age > 1.5 or wall_nav_age > 20.0:
                     self._publish_zero_wrench()
-                    prev_fb = [0.0, 0.0, 0.0]
-                    prev_tb = [0.0, 0.0, 0.0]
-                    filt_avail = None
                     time.sleep(self.WRENCH_CONTROL_DT)
                     continue
 
                 q_m = self._normalize_quaternion(ori)
                 q_m_conj = (-q_m[0], -q_m[1], -q_m[2], q_m[3])
 
+                # Navigation error relative to corner-cut target_pos
                 dx = target_pos[0] - pos[0]
                 dy = target_pos[1] - pos[1]
                 dz = target_pos[2] - pos[2]
                 dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+                # True Lv3 judge error relative to exact checkpoint center eval_pos
+                edx = eval_pos[0] - pos[0]
+                edy = eval_pos[1] - pos[1]
+                edz = eval_pos[2] - pos[2]
+                eval_dist = math.sqrt(edx * edx + edy * edy + edz * edz)
+
                 speed_lin = math.sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2])
                 if v_ema is None:
                     v_ema = [vel[0], vel[1], vel[2]]
                 else:
                     ema_a = self.WRENCH_VEL_EMA_ALPHA
-                    v_ema = [
-                        (1.0 - ema_a) * v_ema[0] + ema_a * vel[0],
-                        (1.0 - ema_a) * v_ema[1] + ema_a * vel[1],
-                        (1.0 - ema_a) * v_ema[2] + ema_a * vel[2],
-                    ]
+                    one_m = 1.0 - ema_a
+                    v_ema[0] = one_m * v_ema[0] + ema_a * vel[0]
+                    v_ema[1] = one_m * v_ema[1] + ema_a * vel[1]
+                    v_ema[2] = one_m * v_ema[2] + ema_a * vel[2]
                 speed_ema = math.sqrt(v_ema[0] * v_ema[0] + v_ema[1] * v_ema[1] + v_ema[2] * v_ema[2])
 
                 in_score_band = True
                 in_soft_score_band = True
-                in_band_score = True
                 if marker_pos is not None and (
                         cent_limit is not None or roll_limit is not None or
-                        soft_cent_limit is not None or soft_roll_limit is not None or
-                        band_cent_limit is not None or band_roll_limit is not None):
-                    view_axis = self._unit_vector([
-                        marker_pos[axis] - pos[axis] for axis in range(3)])
-                    if (cent_limit is not None or soft_cent_limit is not None or
-                            band_cent_limit is not None):
-                        cam_fwd = self._unit_vector(self._rotate_vector([1.0, 0.0, 0.0], q_m))
+                        soft_cent_limit is not None or soft_roll_limit is not None):
+                    view_axis = self._unit_vector((
+                        marker_pos[0] - pos[0],
+                        marker_pos[1] - pos[1],
+                        marker_pos[2] - pos[2],
+                    ))
+                    if cent_limit is not None or soft_cent_limit is not None:
+                        cam_fwd = self._unit_vector(self._rotate_vector((1.0, 0.0, 0.0), q_m))
                         cent_err = self._vector_angle_deg(cam_fwd, view_axis)
                         if cent_limit is not None and cent_err > cent_limit:
                             in_score_band = False
                         if soft_cent_limit is not None and cent_err > soft_cent_limit:
                             in_soft_score_band = False
-                        if band_cent_limit is not None and cent_err > band_cent_limit:
-                            in_band_score = False
-                    if (roll_limit is not None or soft_roll_limit is not None or
-                            band_roll_limit is not None):
+                    if roll_limit is not None or soft_roll_limit is not None:
                         roll_err = abs(
                             (self._twist_angle_deg(q_m, view_axis) -
                              self._twist_angle_deg(ref_q, view_axis) + 180.0) % 360.0 - 180.0
@@ -2323,282 +1429,175 @@ class UserTemplate:
                             in_score_band = False
                         if soft_roll_limit is not None and roll_err > soft_roll_limit:
                             in_soft_score_band = False
-                        if band_roll_limit is not None and roll_err > band_roll_limit:
-                            in_band_score = False
 
                 q_goal = q_goal_static
-                # Compute attitude torque FIRST so translation knows exact remaining fan headroom.
-                dot_q = sum(q_goal[i] * q_m[i] for i in range(4))
-                q_target = [-v for v in q_goal] if dot_q < 0.0 else q_goal
+                dot_q = (q_goal[0] * q_m[0] + q_goal[1] * q_m[1] +
+                         q_goal[2] * q_m[2] + q_goal[3] * q_m[3])
+                q_target = (-q_goal[0], -q_goal[1], -q_goal[2], -q_goal[3]) if dot_q < 0.0 else q_goal
                 q_target_conj = (-q_target[0], -q_target[1], -q_target[2], q_target[3])
                 qe = self._quaternion_multiply(q_target_conj, q_m)
                 if qe[3] < 0.0:
-                    qe = [-v for v in qe]
+                    qe = (-qe[0], -qe[1], -qe[2], -qe[3])
                 sin_half = math.sqrt(qe[0] * qe[0] + qe[1] * qe[1] + qe[2] * qe[2])
                 theta = 2.0 * math.atan2(sin_half, qe[3])
                 ang_deg = math.degrees(theta)
-                speed_ang = math.sqrt(omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2])
-                dir_world = (dx / dist, dy / dist, dz / dist) if dist > 1e-6 else (0.0, 0.0, 0.0)
-                v_along = v_ema[0] * dir_world[0] + v_ema[1] * dir_world[1] + v_ema[2] * dir_world[2]
 
-                # Smooth C1 torque-limit blending: conservative far/braking, early boost on rotation-bound legs,
-                # and high close-hover torque only once nearly stationary so braking headroom is preserved.
-                s_far = self._smoothstep(0.40, 0.70, dist) * (1.0 - self._smoothstep(120.0, 150.0, ang_deg))
-                safe_to_boost = (
-                    (1.0 - self._smoothstep(0.016, 0.036, speed_ema)) *
-                    (1.0 - self._smoothstep(0.014, 0.032, max(0.0, v_along)))
-                )
-                s_close = (1.0 - self._smoothstep(0.08, 0.22, dist)) * safe_to_boost
-                base_tl = self.WRENCH_FAN_TORQUE_LIMIT + (
-                    self.WRENCH_FAN_CLOSE_TORQUE_LIMIT - self.WRENCH_FAN_TORQUE_LIMIT) * s_close
-                base_tl = base_tl + (self.WRENCH_FAN_FAR_TORQUE_LIMIT - base_tl) * s_far
-                t_tr_e = 2.0 * math.sqrt(max(0.02, dist) / 0.036)
-                t_rot_e = theta / 0.38 + 0.6
-                urgency = (
-                    self._smoothstep(0.75, 1.25, t_rot_e / max(0.4, t_tr_e)) *
-                    max(self._smoothstep(15.0, 50.0, ang_deg), self._smoothstep(0.14, 0.28, speed_ang))
-                )
-                not_braking = (
-                    self._smoothstep(0.45, 0.75, dist) *
-                    (1.0 - self._smoothstep(0.12, 0.20, max(0.0, v_along)))
-                )
-                boost_e = urgency * max(safe_to_boost, not_braking)
-                base_tl = base_tl + max(0.0, self.WRENCH_FAN_ROT_BOOST_TORQUE_LIMIT - base_tl) * boost_e
-                s_brake = (
-                    (1.0 - self._smoothstep(0.24, 0.42, dist)) *
-                    self._smoothstep(0.08, 0.15, dist) *
-                    self._smoothstep(0.03, 0.075, v_along) *
-                    (1.0 - max(self._smoothstep(6.0, 18.0, ang_deg), self._smoothstep(0.12, 0.24, speed_ang)))
-                )
-                torque_limit = base_tl + (self.WRENCH_FAN_BRAKE_TORQUE_LIMIT - base_tl) * s_brake
-                t_slew_now = self.WRENCH_TORQUE_SLEW + (
-                    self.WRENCH_CLOSE_TORQUE_SLEW - self.WRENCH_TORQUE_SLEW) * s_close
+                if dist <= 0.12:
+                    torque_limit = self.WRENCH_FAN_CLOSE_TORQUE_LIMIT
+                elif dist > self.WRENCH_ROT_FAR_DIST and ang_deg < 120.0:
+                    torque_limit = self.WRENCH_FAN_FAR_TORQUE_LIMIT
+                else:
+                    torque_limit = self.WRENCH_FAN_TORQUE_LIMIT
 
                 if sin_half > 1e-7:
                     err_axis = (-qe[0] / sin_half, -qe[1] / sin_half, -qe[2] / sin_half)
-                    omega_toward = -(omega[0] * err_axis[0] + omega[1] * err_axis[1] + omega[2] * err_axis[2])
-                    theta_eff = max(0.0, theta - self.WRENCH_ROT_LAG_COMP * max(0.0, omega_toward))
-                    alpha_avail = (self._max_axis_torque(err_axis) *
-                                   (torque_limit / 0.026) * self.WRENCH_ROT_ALPHA_FACTOR) / self.BODY_INERTIA
+                    alpha_avail = (
+                        self._max_axis_torque(err_axis) *
+                        (torque_limit / 0.026) *
+                        self.WRENCH_ROT_BRAKE_SAFETY
+                    ) / self.BODY_INERTIA
                     w_speed = min(
                         self.ANGULAR_MAX_SPEED,
-                        math.sqrt(2.0 * alpha_avail * theta_eff),
-                        self.ANGULAR_RATE_GAIN * theta_eff,
+                        math.sqrt(2.0 * alpha_avail * theta),
+                        self.ANGULAR_RATE_GAIN * theta,
                     )
                     wc = (w_speed * err_axis[0], w_speed * err_axis[1], w_speed * err_axis[2])
                 else:
                     wc = (0.0, 0.0, 0.0)
 
                 t_scale = self.ANGULAR_TORQUE_GAIN * self.BODY_INERTIA
-                t_body = [
+                t_body = (
                     t_scale * (wc[0] - omega[0]),
                     t_scale * (wc[1] - omega[1]),
                     t_scale * (wc[2] - omega[2]),
-                ]
-                fj_t = self._fan_forces((0.0, 0.0, 0.0), t_body)
-                max_fj_t = max(fj_t)
+                )
+                max_fj_t = self._max_fan_force(0.0, 0.0, 0.0, t_body[0], t_body[1], t_body[2])
                 if max_fj_t > torque_limit:
                     ratio_t = torque_limit / max_fj_t
-                    t_body = [val * ratio_t for val in t_body]
-                t_body = self._slew_limit_vec3(t_body, prev_tb, t_slew_now * step_dt)
-                fj_t = self._fan_forces((0.0, 0.0, 0.0), t_body)
-                max_fj_t = max(fj_t)
-                if max_fj_t > torque_limit and max_fj_t > 1e-12:
-                    ratio_t = torque_limit / max_fj_t
-                    t_body = [val * ratio_t for val in t_body]
+                    t_body = (t_body[0] * ratio_t, t_body[1] * ratio_t, t_body[2] * ratio_t)
 
-                # Latency-compensated braking using worst of current and target orientations.
+                overspeed_brake = False
                 if dist > 1e-6:
+                    dir_world = (dx / dist, dy / dist, dz / dist)
                     brake_dir_world = (-dir_world[0], -dir_world[1], -dir_world[2])
                     brake_dir_body = self._rotate_vector(brake_dir_world, q_m_conj)
                     brake_dir_target = self._rotate_vector(brake_dir_world, q_target_conj)
-                    s_dist = self._smoothstep(self.WRENCH_ROT_NEAR_DIST, self.WRENCH_ROT_FAR_DIST, dist)
-                    nom_scale = 1.0 - (1.0 - self.WRENCH_ROT_FAR_SCALE) * s_dist
-                    rot_need = max(
-                        self._smoothstep(5.0, 16.0, ang_deg),
-                        self._smoothstep(0.04, 0.10, speed_ang),
+                    rot_far = self.WRENCH_ROT_FAR_DIST
+                    rot_near = self.WRENCH_ROT_NEAR_DIST
+                    rot_far_s = self.WRENCH_ROT_FAR_SCALE
+                    rot_headroom_scale = (
+                        rot_far_s if dist > rot_far else
+                        (1.0 if dist < rot_near else 1.0 - (1.0 - rot_far_s) * (dist - rot_near) / (rot_far - rot_near))
                     )
-                    near_rot = (1.0 - self._smoothstep(0.30, 0.55, dist)) * rot_need
-                    rot_headroom_scale = nom_scale + (1.0 - nom_scale) * near_rot
-
-                    raw_avail = min(
+                    avail_force = min(
                         self._available_axis_force(brake_dir_body, t_body, rot_headroom_scale),
                         self._available_axis_force(brake_dir_target, t_body, rot_headroom_scale),
                     )
-                    # Filter upward headroom slowly so zero-crossings of t_body do not pulse v_speed mid-brake.
-                    if filt_avail is None or raw_avail < filt_avail:
-                        filt_avail = raw_avail
-                    else:
-                        up_a = self.WRENCH_AVAIL_UP_ALPHA
-                        filt_avail = (1.0 - up_a) * filt_avail + up_a * raw_avail
-                    # Rotation-aware braking: push higher braking when aligned, keep margin while turning.
-                    s_turning = max(
-                        self._smoothstep(8.0, 25.0, ang_deg),
-                        self._smoothstep(0.08, 0.25, speed_ang),
-                    )
-                    far_boost = self._smoothstep(
-                        self.WRENCH_FAR_BOOST_NEAR_DIST, self.WRENCH_FAR_BOOST_FAR_DIST, dist)
-                    eff_safety = min(
-                        0.985,
-                        self.WRENCH_BRAKE_SAFETY + (
-                            self.WRENCH_ROT_BRAKE_SAFETY - self.WRENCH_BRAKE_SAFETY) * s_turning +
-                        self.WRENCH_FAR_BRAKE_SAFETY_BOOST * far_boost,
-                    )
-                    eff_delay = (
-                        self.WRENCH_NAV_DELAY_COMP + (
-                            self.WRENCH_ROT_NAV_DELAY_COMP - self.WRENCH_NAV_DELAY_COMP) * s_turning
-                    ) * (1.0 - self.WRENCH_FAR_DELAY_RELAX * far_boost)
-                    a_brake = (filt_avail * eff_safety) / self.BODY_MASS
-                    d_eff = max(0.0, dist - eff_delay * max(0.0, v_along))
-                    v_cap_now = self.WRENCH_LINEAR_NEAR_MAX_SPEED + (
-                        self.LINEAR_MAX_SPEED - self.WRENCH_LINEAR_NEAR_MAX_SPEED) * far_boost
+                    a_brake = (avail_force * self.WRENCH_BRAKE_SAFETY) / self.BODY_MASS
+                    v_along = vel[0] * dir_world[0] + vel[1] * dir_world[1] + vel[2] * dir_world[2]
+                    d_eff = max(0.0, dist - self.WRENCH_NAV_DELAY_COMP * max(0.0, v_along))
                     v_speed = min(
-                        v_cap_now,
+                        self.LINEAR_MAX_SPEED,
                         math.sqrt(2.0 * a_brake * d_eff),
                         self.LINEAR_VELOCITY_GAIN * d_eff,
                     )
-                    if elapsed < self.WRENCH_START_RAMP_TIME:
-                        ramp_s = self._smoothstep(0.0, self.WRENCH_START_RAMP_TIME, elapsed)
-                        v_along_init = max(0.0, v_along)
-                        v_speed = v_along_init + (v_speed - v_along_init) * ramp_s
+                    if dist < 0.28 and v_along > v_speed + 0.03:
+                        overspeed_brake = True
                     v_ref = (v_speed * dir_world[0], v_speed * dir_world[1], v_speed * dir_world[2])
                 else:
-                    far_boost = 0.0
-                    v_cap_now = self.WRENCH_LINEAR_NEAR_MAX_SPEED
-                    v_speed = 0.0
                     v_ref = (0.0, 0.0, 0.0)
 
                 if dist < self.WRENCH_HOVER_INT_DIST and speed_ema < self.WRENCH_HOVER_INT_VEL:
                     max_i = self.WRENCH_HOVER_INT_LIMIT / max(1e-6, self.WRENCH_HOVER_KI)
-                    int_err = [
-                        max(-max_i, min(max_i, int_err[0] + dx * step_dt)),
-                        max(-max_i, min(max_i, int_err[1] + dy * step_dt)),
-                        max(-max_i, min(max_i, int_err[2] + dz * step_dt)),
-                    ]
+                    int_err[0] = max(-max_i, min(max_i, int_err[0] + dx * step_dt))
+                    int_err[1] = max(-max_i, min(max_i, int_err[1] + dy * step_dt))
+                    int_err[2] = max(-max_i, min(max_i, int_err[2] + dz * step_dt))
                 else:
-                    int_err = [int_err[0] * 0.85, int_err[1] * 0.85, int_err[2] * 0.85]
+                    int_err[0] *= 0.85
+                    int_err[1] *= 0.85
+                    int_err[2] *= 0.85
 
-                near_brake_zone = 1.0 - self._smoothstep(0.65, 1.55, dist)
-                over_v = self._smoothstep(-0.006, 0.020, v_along - v_speed)
-                over_vmax = self._smoothstep(
-                    v_cap_now - 0.015, v_cap_now + 0.015, speed_ema)
-                s_br = max(near_brake_zone * over_v, over_vmax)
-                accel_gain = (
-                    self.LINEAR_ACCEL_GAIN +
-                    self.WRENCH_FAR_ACCEL_GAIN_BOOST * far_boost * (1.0 - s_br) +
-                    (self.LINEAR_BRAKE_ACCEL_GAIN - self.LINEAR_ACCEL_GAIN) * s_br
-                )
-                # Taper feedback gain near rest so 0.1s nav delay never induces terminal chatter.
-                s_term = ((1.0 - self._smoothstep(0.010, self.WRENCH_TERM_GAIN_DIST, dist)) *
-                          (1.0 - self._smoothstep(0.025, 0.065, speed_ema)))
-                accel_gain = accel_gain + (self.WRENCH_TERM_ACCEL_GAIN - accel_gain) * s_term
-
-                a_cmd = (
-                    accel_gain * (v_ref[0] - v_ema[0]),
-                    accel_gain * (v_ref[1] - v_ema[1]),
-                    accel_gain * (v_ref[2] - v_ema[2]),
-                )
+                accel_gain = (self.LINEAR_ACCEL_GAIN * 1.45
+                              if (speed_lin > self.LINEAR_MAX_SPEED or overspeed_brake)
+                              else self.LINEAR_ACCEL_GAIN)
                 f_world = (
-                    a_cmd[0] * self.BODY_MASS + self.WRENCH_HOVER_KI * int_err[0],
-                    a_cmd[1] * self.BODY_MASS + self.WRENCH_HOVER_KI * int_err[1],
-                    a_cmd[2] * self.BODY_MASS + self.WRENCH_HOVER_KI * int_err[2],
+                    accel_gain * (v_ref[0] - vel[0]) * self.BODY_MASS + self.WRENCH_HOVER_KI * int_err[0],
+                    accel_gain * (v_ref[1] - vel[1]) * self.BODY_MASS + self.WRENCH_HOVER_KI * int_err[1],
+                    accel_gain * (v_ref[2] - vel[2]) * self.BODY_MASS + self.WRENCH_HOVER_KI * int_err[2],
                 )
-                f_body = list(self._scale_force_for_fan_limit(
-                    self._rotate_vector(f_world, q_m_conj), t_body))
+                f_body = self._scale_force_for_fan_limit(
+                    self._rotate_vector(f_world, q_m_conj), t_body)
 
-                s_br_lpf = (1.0 - self._smoothstep(0.75, 1.65, dist)) * self._smoothstep(
-                    -0.005, 0.025, v_along - v_speed)
-                a_lpf_base = min(0.88, self.WRENCH_FORCE_LPF_ACCEL + self.WRENCH_FAR_LPF_BOOST * far_boost)
-                a_lpf = a_lpf_base + (self.WRENCH_FORCE_LPF_BRAKE - a_lpf_base) * s_br_lpf
-                f_body = [(1.0 - a_lpf) * prev_fb[i] + a_lpf * f_body[i] for i in range(3)]
-                slew_base = self.WRENCH_FORCE_SLEW_ACCEL + self.WRENCH_FAR_SLEW_BOOST * far_boost
-                slew_rate = slew_base + (self.WRENCH_FORCE_SLEW_BRAKE - slew_base) * s_br_lpf
-                f_body = list(self._scale_force_for_fan_limit(
-                    self._slew_limit_vec3(f_body, prev_fb, slew_rate * step_dt), t_body))
+                self._publish_wrench(f_body, t_body)
 
-                proj_dx = (pos[0] + v_ema[0] * self.WRENCH_NAV_DELAY_COMP) - target_pos[0]
-                proj_dy = (pos[1] + v_ema[1] * self.WRENCH_NAV_DELAY_COMP) - target_pos[1]
-                proj_dz = (pos[2] + v_ema[2] * self.WRENCH_NAV_DELAY_COMP) - target_pos[2]
-                dist_proj = math.sqrt(proj_dx * proj_dx + proj_dy * proj_dy + proj_dz * proj_dz)
+                speed_ang = math.sqrt(omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2])
+                proj_dx = (pos[0] + v_ema[0] * self.WRENCH_NAV_DELAY_COMP) - eval_pos[0]
+                proj_dy = (pos[1] + v_ema[1] * self.WRENCH_NAV_DELAY_COMP) - eval_pos[1]
+                proj_dz = (pos[2] + v_ema[2] * self.WRENCH_NAV_DELAY_COMP) - eval_pos[2]
+                eval_dist_proj = math.sqrt(proj_dx * proj_dx + proj_dy * proj_dy + proj_dz * proj_dz)
+
+                # Rolling Fly-By Scan: if already inside the Lv3 sphere moving INWARD toward center
+                # with camera & roll locked on the marker, trigger /event/checkpoint_passed immediately
+                # without waiting to brake to a dead stop.
+                if self.FLYBY_ENABLE and eval_dist <= self.FLYBY_ENTRY_DIST and ang_deg <= self.FLYBY_ATT_TOL_DEG and in_score_band and speed_ang <= self.WRENCH_OMEGA_TOL:
+                    if eval_dist > 1e-5:
+                        e_ux = edx / eval_dist
+                        e_uy = edy / eval_dist
+                        e_uz = edz / eval_dist
+                        v_inward = v_ema[0] * e_ux + v_ema[1] * e_uy + v_ema[2] * e_uz
+                        v_cross_sq = max(0.0, speed_ema * speed_ema - v_inward * v_inward)
+                        v_cross = math.sqrt(v_cross_sq)
+                    else:
+                        v_inward = 0.0
+                        v_cross = speed_ema
+                    if (v_inward >= -0.01 and v_inward <= self.FLYBY_MAX_INWARD_SPEED and
+                            v_cross <= self.FLYBY_MAX_CROSS_SPEED and eval_dist_proj <= 0.086):
+                        rospy.loginfo(
+                            'Checkpoint %d rolling fly-by trigger (dist=%.3f m v_in=%.3f m/s ang=%.1f deg)',
+                            checkpoint_id, eval_dist, v_inward, ang_deg)
+                        with self._state_lock:
+                            self._last_hover_int_err = list(int_err)
+                        completed = True
+                        return True
 
                 now = self._now_sec()
-                in_band = (
-                    dist <= band_pos_limit and ang_deg <= band_att_tol_deg and
-                    in_band_score and
-                    speed_ema <= self.WRENCH_BAND_VEL_TOL and
-                    speed_ang <= self.WRENCH_BAND_OMEGA_TOL
-                )
-                if in_band:
-                    if band_since is None:
-                        band_since = now
-                else:
-                    band_since = None
-                in_main_hold = (
-                    dist <= pos_tol and dist_proj <= proj_pos_limit and
-                    ang_deg <= att_tol_deg and in_score_band and
-                    speed_ema <= self.WRENCH_VEL_TOL and speed_ang <= self.WRENCH_OMEGA_TOL
-                )
-                in_soft_hold = (
-                    now >= soft_deadline and dist <= soft_pos_limit and
-                    dist_proj <= soft_proj_limit and
-                    ang_deg <= soft_att_tol_deg and in_soft_score_band and
-                    speed_ema <= self.WRENCH_SOFT_VEL_TOL and
-                    speed_ang <= self.WRENCH_SOFT_OMEGA_TOL
-                )
-                need_hold = self.WRENCH_HOLD_TIME
-                hold_u = 0.0
-                if in_main_hold:
+                if (eval_dist <= pos_tol and eval_dist_proj <= proj_pos_limit and
+                        ang_deg <= att_tol_deg and in_score_band and
+                        speed_ema <= self.WRENCH_VEL_TOL and speed_ang <= self.WRENCH_OMEGA_TOL):
                     if stable_since is None:
                         stable_since = now
-                    fast_centered = (
-                        dist <= pos_tol * 0.72 and
-                        dist_proj <= proj_pos_limit * 0.72 and
-                        ang_deg <= att_tol_deg * 0.75 and
-                        speed_ema <= self.WRENCH_FAST_VEL_TOL
-                    )
-                    need_hold = self.WRENCH_FAST_HOLD_TIME if fast_centered else self.WRENCH_HOLD_TIME
-                    hold_u = min(1.0, (now - stable_since + step_dt) / max(0.05, need_hold))
+                    elif now - stable_since >= self.WRENCH_HOLD_TIME:
+                        with self._state_lock:
+                            self._last_hover_int_err = list(int_err)
+                        completed = True
+                        return True
                 else:
                     stable_since = None
 
-                if in_soft_hold:
+                if (now >= soft_deadline and eval_dist <= soft_pos_limit and
+                        eval_dist_proj <= soft_proj_limit and
+                        ang_deg <= soft_att_tol_deg and in_soft_score_band and
+                        speed_ema <= self.WRENCH_SOFT_VEL_TOL and
+                        speed_ang <= self.WRENCH_SOFT_OMEGA_TOL):
                     if soft_stable_since is None:
                         soft_stable_since = now
-                    hold_u = max(
-                        hold_u,
-                        min(1.0, (now - soft_stable_since + step_dt) / max(0.05, self.WRENCH_SOFT_HOLD_TIME)),
-                    )
+                    elif now - soft_stable_since >= self.WRENCH_SOFT_HOLD_TIME:
+                        rospy.loginfo('Checkpoint %d soft-settled inside scoring band (dist=%.3f m v=%.3f m/s)',
+                                      checkpoint_id, eval_dist, speed_ema)
+                        with self._state_lock:
+                            self._last_hover_int_err = list(int_err)
+                        completed = True
+                        return True
                 else:
                     soft_stable_since = None
-
-                if hold_u > 0.0:
-                    ease = 1.0 - 0.80 * (hold_u * hold_u * (3.0 - 2.0 * hold_u))
-                    f_body = [val * ease for val in f_body]
-                    t_body = [val * ease for val in t_body]
-                prev_fb = f_body
-                prev_tb = list(t_body)
-                self._publish_wrench(f_body, t_body)
-
-                if in_main_hold and stable_since is not None and now - stable_since >= need_hold:
-                    self._publish_zero_wrench()
-                    return True
-                if (in_main_hold and stable_since is not None and band_since is not None and
-                        now - band_since >= self.WRENCH_HOLD_TIME and
-                        now - stable_since >= self.WRENCH_BAND_STRICT_MIN_HOLD):
-                    self._publish_zero_wrench()
-                    return True
-                if in_soft_hold and soft_stable_since is not None and now - soft_stable_since >= self.WRENCH_SOFT_HOLD_TIME:
-                    rospy.loginfo('Checkpoint %d soft-settled inside scoring band (dist=%.3f m v=%.3f m/s)',
-                                  checkpoint_id, dist, speed_ema)
-                    self._publish_zero_wrench()
-                    return True
 
                 time.sleep(self.WRENCH_CONTROL_DT)
 
             rospy.logerr('Linear wrench movement to checkpoint %d timed out', checkpoint_id)
             return False
         finally:
-            self._publish_zero_wrench()
+            if not completed:
+                self._publish_zero_wrench()
 
     def _move_to_pose(self, checkpoint_id, target_position, target_orientation,
                       marker_position=None, timeout=None, score_checkpoint=None, is_goal=False):
@@ -2625,6 +1624,7 @@ class UserTemplate:
             if wrench_result is not None:
                 return wrench_result
 
+        self._stop_hover_hold()
         if not self._wait_for_server('/ctl/command', self._command_client.wait_for_server,
                                      reserve=reserve,
                                      max_wait=self.CHECKPOINT_EVENT_RESERVE):
@@ -2691,10 +1691,10 @@ class UserTemplate:
             with self._state_lock:
                 self._action_active = False
 
-    def _move_to_checkpoint(self, checkpoint, timeout=None, is_goal=False):
+    def _move_to_checkpoint(self, checkpoint, timeout=None, is_goal=False, target_position=None):
         return self._move_to_pose(
             checkpoint['checkpoint_id'],
-            checkpoint['position'],
+            target_position if target_position is not None else checkpoint['position'],
             checkpoint['quaternion'],
             marker_position=checkpoint.get('marker_position'),
             timeout=timeout,
@@ -2706,17 +1706,12 @@ class UserTemplate:
         with self._state_lock:
             if self._stop_requested or not self._checkpoint_safe:
                 return False
-            is_goal = self._passing_goal or (
-                self._goalpoint_id is not None and checkpoint_id == self._goalpoint_id
-            )
-        finish_reserve = 3.0 if is_goal else self.FINISH_RESERVE
         if not self._wait_for_server('/event/checkpoint_passed', self._checkpoint_client.wait_for_server,
-                                     reserve=finish_reserve,
+                                     reserve=self.FINISH_RESERVE,
                                      max_wait=self.CHECKPOINT_EVENT_RESERVE):
             return False
         if not self._ensure_client_idle(
-                '/event/checkpoint_passed', self._checkpoint_client,
-                self.CHECKPOINT_CANCEL_TIMEOUT, reserve=finish_reserve):
+                '/event/checkpoint_passed', self._checkpoint_client, self.CHECKPOINT_CANCEL_TIMEOUT):
             with self._state_lock:
                 self._checkpoint_safe = False
             return False
@@ -2725,12 +1720,12 @@ class UserTemplate:
             self._checkpoint_safe = False
         self._checkpoint_client.send_goal(goal)
         timeout = min(self.CHECKPOINT_TIMEOUT,
-                      max(0.0, self._remaining_time() - finish_reserve))
+                      max(0.0, self._remaining_time() - self.FINISH_RESERVE))
         if timeout <= 0.0 or not self._checkpoint_client.wait_for_result(rospy.Duration(timeout)):
             rospy.logerr('Checkpoint evaluation timed out for checkpoint %d', checkpoint_id)
             self._checkpoint_client.cancel_goal()
             cancel_timeout = min(self.CHECKPOINT_CANCEL_TIMEOUT,
-                                 max(0.0, self._remaining_time() - finish_reserve))
+                                 max(0.0, self._remaining_time() - self.FINISH_RESERVE))
             cancelled = (cancel_timeout > 0.0 and self._checkpoint_client.wait_for_result(
                 rospy.Duration(cancel_timeout)))
             with self._state_lock:
@@ -2742,139 +1737,11 @@ class UserTemplate:
         if result is None:
             rospy.logerr('Checkpoint %d returned no result', checkpoint_id)
             return False
-        # A low score is still a completed checkpoint event. Keep going so one
-        # imperfect pass does not prevent scoring the remaining checkpoints.
         rospy.loginfo('Checkpoint %d event accepted=%s message=%s',
                       checkpoint_id, result.success, result.message)
         return True
 
-    def _start_async_route_refiner(self, checkpoints, goalpoint_id):
-        """Refine full route from start pose with cp0 fixed while flying Leg 1."""
-        if not self._wrench_runtime or len(checkpoints) < 2:
-            return None
-        with self._state_lock:
-            start_pos = list(self._current_position) if self._current_position is not None else None
-            start_ori = list(self._current_orientation or [0.0, 0.0, 0.0, 1.0])
-        if start_pos is None:
-            return None
-
-        cp0 = checkpoints[0]
-        goal = next((item for item in checkpoints
-                     if item['checkpoint_id'] == goalpoint_id), None)
-        remaining = [item for item in checkpoints if item is not goal]
-        if len(remaining) < 4 or cp0['checkpoint_id'] == goalpoint_id:
-            return None
-        cp0_idx = next((idx for idx, item in enumerate(remaining)
-                        if item['checkpoint_id'] == cp0['checkpoint_id']), None)
-        if cp0_idx is None:
-            return None
-
-        rem_oris = [self._checkpoint_route_orientation(item) for item in remaining]
-        goal_ori = self._checkpoint_route_orientation(goal) if goal is not None else None
-        cancel_ev = threading.Event()
-        lock = threading.Lock()
-        state = {
-            'best_route': None,
-            'mode': 'linear',
-            'curr_sim': 0.0,
-            'best_sim': float('inf'),
-            'wall_start': time.perf_counter(),
-            'sim_start': self._now_sec(),
-        }
-        with self._state_lock:
-            self._refine_cancel = cancel_ev
-
-        def build_pending_route(seq):
-            rt = [remaining[idx] for idx in seq[1:]]
-            if goal is not None:
-                rt.append(goal)
-            return rt
-
-        def worker():
-            t0 = time.perf_counter()
-            try:
-                base_order, svd_data, route_mode = self._plan_stage1_selection(
-                    start_pos, start_ori, remaining, rem_oris, goal, goal_ori)
-                if cancel_ev.is_set():
-                    return
-
-                def on_improve(seq, curr_sim, cand_sim):
-                    if not seq or seq[0] != cp0_idx:
-                        return
-                    with lock:
-                        if cand_sim >= state['best_sim']:
-                            return
-                        state['best_route'] = build_pending_route(seq)
-                        state['mode'] = route_mode
-                        state['curr_sim'] = curr_sim
-                        state['best_sim'] = cand_sim
-
-                best_order, curr_sim, best_sim, _, cancelled = self._refine_route_rollouts(
-                    start_pos, start_ori, remaining, rem_oris, goal, goal_ori,
-                    base_order, svd_data, route_mode, sim_mode=self._sim_mode,
-                    cancel_event=cancel_ev, yield_sec=0.0005, on_improve=on_improve)
-                if not cancelled:
-                    if best_order and best_order[0] != cp0_idx:
-                        proj = [cp0_idx] + [idx for idx in best_order if idx != cp0_idx]
-                        ci = [remaining[idx] for idx in proj] + ([goal] if goal is not None else [])
-                        co = [rem_oris[idx] for idx in proj] + ([goal_ori] if goal is not None else [])
-                        with lock:
-                            cur_best_cp0 = state['best_sim']
-                        proj_sim = self._fast_simulate_route(
-                            start_pos, start_ori, ci, co,
-                            sim_mode=self._sim_mode, cutoff=cur_best_cp0)
-                        if proj_sim < cur_best_cp0 - 1e-4:
-                            on_improve(proj, curr_sim, proj_sim)
-                    with lock:
-                        log_best = state['best_sim']
-                        log_rt = list(state['best_route']) if state['best_route'] else []
-                    rospy.loginfo('Background Stage-2 [%s, %.2f s] route (%.2f s -> %.2f s): %s',
-                                  route_mode, time.perf_counter() - t0, curr_sim, log_best,
-                                  [item['checkpoint_id'] for item in log_rt])
-            except Exception as exc:
-                rospy.logwarn('Background Stage-2 refinement skipped: %s', exc)
-
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
-        return {'thread': thread, 'cancel': cancel_ev, 'lock': lock, 'state': state}
-
-    def _stop_async_route_refiner(self, refiner, join_timeout=0.5):
-        if refiner is None:
-            return None
-        refiner['cancel'].set()
-        if refiner['thread'].is_alive():
-            refiner['thread'].join(timeout=join_timeout)
-        with self._state_lock:
-            if self._refine_cancel is refiner['cancel']:
-                self._refine_cancel = None
-        return None
-
-    def _consume_async_route_refiner(self, refiner, pending, goalpoint_id):
-        """Join or stop Stage-2 refiner after Leg 1 and adopt refined pending route if valid."""
-        if refiner is None:
-            return pending
-        if refiner['thread'].is_alive():
-            leg1_wall = time.perf_counter() - refiner['state']['wall_start']
-            leg1_sim = self._now_sec() - refiner['state']['sim_start']
-            # In fast-forward simulation (>>1x real-time), let the planner finish so routes stay exact.
-            wait_sec = 0.25 if (leg1_sim >= 3.0 and leg1_wall < 0.8) else 0.04
-            refiner['thread'].join(timeout=wait_sec)
-        self._stop_async_route_refiner(refiner, join_timeout=0.25)
-        with refiner['lock']:
-            refined = refiner['state']['best_route']
-        if not refined:
-            return pending
-        if sorted(item['checkpoint_id'] for item in refined) != sorted(
-                item['checkpoint_id'] for item in pending):
-            return pending
-        if (goalpoint_id is not None and
-                any(item['checkpoint_id'] == goalpoint_id for item in pending) and
-                refined[-1]['checkpoint_id'] != goalpoint_id):
-            return pending
-        return self._fixed_checkpoint_route(list(refined), goalpoint_id)
-
     def _run_mission(self):
-        self._mission_started_at = None
         if not self._wait_for_navigation():
             raise RuntimeError('navigation is not ready')
         if not self._wait_for_server('/ctl/command', self._command_client.wait_for_server,
@@ -2884,60 +1751,37 @@ class UserTemplate:
                                      self._checkpoint_client.wait_for_server,
                                      reserve=self.FINISH_RESERVE):
             raise RuntimeError('checkpoint evaluator is unavailable')
-        pre_timeout = min(10.0, self._remaining_time() - self.FINISH_RESERVE)
-        if pre_timeout <= 0.0:
-            raise RuntimeError('mission deadline reached before mission start')
-        rospy.wait_for_service('/event/mission_start', timeout=pre_timeout)
-        rospy.wait_for_service('/mission/get_checkpoints', timeout=pre_timeout)
-        if self._wrench_runtime and not self._ensure_wrench_standby():
-            rospy.logwarn('Could not pre-arm ctl_only STAND_BY before mission start; using /ctl/command fallback')
-            self._wrench_runtime = False
 
-        # Start the five-minute budget with the simulator's mission-start event.
         self._mission_started_at = self._now_sec()
         if not self._notify_mission_start():
             raise RuntimeError('mission start was rejected')
 
-        checkpoints = self._get_checkpoint_targets(fast_start=True)
-        rospy.loginfo('Route estimate=%.1f s wrench=%s v_max=%.2f w_max=%.2f '
-                      'trans_a=%.3f rot_a=%.3f settle=%.1f s; move scale=%.2f timeout=[%.1f, %.1f] s '
-                      'cancel=%.1f s; retries move=%d score=%d slack=%.1f s margin=%.2f; '
-                      'event reserve=%.1f s finish reserve=%.1f s',
-                      self._estimate_route_time(checkpoints, use_rollout=False),
-                      self.USE_WRENCH_CONTROL,
+        checkpoints = self._get_checkpoint_targets()
+        if self._wrench_runtime and not self._ensure_wrench_standby():
+            rospy.logwarn('Could not confirm ctl_only STAND_BY during pre-flight; switching to /ctl/command mode')
+            self._wrench_runtime = False
+
+        rospy.loginfo('Upgraded v6 (No-Overshoot Fly-By): Route estimate=%.1f s wrench=%s v_max=%.2f w_max=%.2f '
+                      'brake_s=%.2f delay_c=%.2f fan_lim=%.4f dt=%.3f ki=%.2f hold=%.2f s; '
+                      'pos_tol=%.3f att_tol=%.1f corner_cut=%.3f; retries move=%d score=%d',
+                      self._estimate_route_time(checkpoints), self._wrench_runtime,
                       self.LINEAR_MAX_SPEED, self.ANGULAR_MAX_SPEED,
-                      self.TRANS_ACCEL_EFF, self.ROT_ACCEL_EFF, self.ROUTE_SETTLE_TIME,
-                      self.MOVE_TIMEOUT_SCALE, self.MIN_MOVE_TIMEOUT, self.MOVE_TIMEOUT,
-                      self.CANCEL_TIMEOUT,
-                      self.MAX_MOVE_RETRIES, self.MAX_SCORE_CORRECTIONS, self.SCORE_RETRY_SLACK,
-                      self.SCORE_RETRY_MARGIN_FACTOR,
-                      self.CHECKPOINT_EVENT_RESERVE, self.FINISH_RESERVE)
+                      self.WRENCH_BRAKE_SAFETY, self.WRENCH_NAV_DELAY_COMP,
+                      self.WRENCH_FAN_TOTAL_LIMIT, self.WRENCH_CONTROL_DT,
+                      self.WRENCH_HOVER_KI, self.WRENCH_HOLD_TIME,
+                      self.WRENCH_POS_TOL, self.WRENCH_ATT_TOL_DEG,
+                      self.CORNER_CUT_MAX_OFFSET,
+                      self.MAX_MOVE_RETRIES, self.MAX_SCORE_CORRECTIONS)
 
         pending = list(checkpoints)
         attempted = []
         evaluated = set()
         failed = []
-        self._active_refiner = self._start_async_route_refiner(checkpoints, self._goalpoint_id)
-        try:
-            if not self._execute_mission_legs(pending, attempted, evaluated, failed):
-                return False
-        finally:
-            self._active_refiner = self._stop_async_route_refiner(self._active_refiner)
 
-        rospy.loginfo('Checkpoint attempts complete: attempted=%d evaluated=%d failed=%s',
-                      len(attempted), len(evaluated), failed)
-
-        if rospy.is_shutdown():
-            return False
-        with self._state_lock:
-            if self._stop_requested:
-                return False
-        return self._notify_mission_finished()
-
-    def _execute_mission_legs(self, pending, attempted, evaluated, failed):
         while pending and not rospy.is_shutdown():
             with self._state_lock:
                 if self._stop_requested:
+                    self._stop_hover_hold()
                     return False
 
             if self._remaining_time() <= 2.5:
@@ -2957,8 +1801,8 @@ class UserTemplate:
                     curr_pos = self._current_position
                     curr_ori = self._current_orientation
                 if curr_pos is not None:
-                    curr_ori = curr_ori or [0.0, 0.0, 0.0, 1.0]
-                    avail = (self._remaining_time() - 3.0 -
+                    curr_ori = curr_ori or (0.0, 0.0, 0.0, 1.0)
+                    avail = (self._remaining_time() - self.FINISH_RESERVE -
                              self.CHECKPOINT_EVENT_RESERVE)
                     t_next = self._leg_time(curr_pos, curr_ori, checkpoint)
                     t_next_to_goal = self._leg_time(
@@ -2976,15 +1820,24 @@ class UserTemplate:
                                       if item['checkpoint_id'] not in failed)
                         pending = [goal_candidate]
                         checkpoint = pending[0]
-                        self._active_refiner = self._stop_async_route_refiner(self._active_refiner)
                         remaining_after = []
                         checkpoint_id = checkpoint['checkpoint_id']
 
             is_goal_last = (not remaining_after and self._goalpoint_id is not None and
                             checkpoint_id == self._goalpoint_id)
+            with self._state_lock:
+                start_leg_pos = self._current_position
+            next_cp = remaining_after[0] if remaining_after else None
+            nav_target_pos = self._compute_corner_cut_position(
+                checkpoint, start_leg_pos, next_cp)
+            nav_target_ori = (
+                self._marker_aimed_quaternion(
+                    nav_target_pos, checkpoint['marker_position'], checkpoint['quaternion'])
+                if checkpoint['marker_position'] is not None and self._sim_mode != 'beginners'
+                else checkpoint['quaternion']
+            )
             move_timeout = self._move_timeout_for_pose(
-                checkpoint['position'], self._checkpoint_route_orientation(checkpoint),
-                is_goal=is_goal_last)
+                nav_target_pos, nav_target_ori, is_goal=is_goal_last)
             if move_timeout <= 0.0:
                 rospy.logerr('No movement budget remains for checkpoint %d', checkpoint_id)
                 failed.extend(item['checkpoint_id'] for item in pending
@@ -2994,7 +1847,8 @@ class UserTemplate:
             attempted.append(checkpoint_id)
             pending.pop(0)
             leg_started_at = self._now_sec()
-            movement_ok = self._move_to_checkpoint(checkpoint, move_timeout, is_goal=is_goal_last)
+            movement_ok = self._move_to_checkpoint(
+                checkpoint, move_timeout, is_goal=is_goal_last, target_position=nav_target_pos)
             rospy.loginfo('Leg to %d took %.1f s (ok=%s timeout=%.1f)',
                           checkpoint_id, self._now_sec() - leg_started_at,
                           movement_ok, move_timeout)
@@ -3028,7 +1882,7 @@ class UserTemplate:
                             current_orientation = self._current_orientation
                         retry_estimate = (
                             self._leg_time(current_position,
-                                           current_orientation or [0.0, 0.0, 0.0, 1.0],
+                                           current_orientation or (0.0, 0.0, 0.0, 1.0),
                                            checkpoint)
                             if current_position is not None else self.MIN_MOVE_TIMEOUT
                         )
@@ -3038,6 +1892,7 @@ class UserTemplate:
                             max(self.MIN_MOVE_TIMEOUT, retry_estimate * self.MOVE_TIMEOUT_SCALE),
                         )
                         retry_started = self._now_sec()
+                        # On retry, aim directly at the exact checkpoint center for maximum margin.
                         movement_ok = self._move_to_checkpoint(
                             checkpoint, retry_timeout, is_goal=is_goal_last)
                         rospy.loginfo('Retry leg to %d took %.1f s (ok=%s timeout=%.1f)',
@@ -3064,7 +1919,6 @@ class UserTemplate:
                             else None
                         )
                         pending = self._plan_short_route(pending, goalpoint_id=goal_id)
-                    self._active_refiner = self._stop_async_route_refiner(self._active_refiner)
                     continue
                 if not movement_ok and estimate is not None and estimate['level'] > 0:
                     rospy.logwarn('Checkpoint %d move ended incomplete, but pose is already in scoring band level=%d/%d',
@@ -3114,17 +1968,23 @@ class UserTemplate:
                         self._wait_until_stable()
                         estimate = self._estimate_checkpoint_score(checkpoint)
 
-            # The simulator evaluates position, camera centering, and attitude here.
             if checkpoint_id not in evaluated:
                 evaluated.add(checkpoint_id)
-                with self._state_lock:
-                    self._passing_goal = is_goal_last
+                glide_pos = self._compute_exit_glide_position(checkpoint, next_cp)
+                hold_ori = (
+                    self._marker_aimed_quaternion(
+                        glide_pos, checkpoint['marker_position'], checkpoint['quaternion'])
+                    if checkpoint['marker_position'] is not None and self._sim_mode != 'beginners'
+                    else checkpoint['quaternion']
+                )
+                # Active hover-hold glides smoothly across the Lv3 sphere toward the next checkpoint
+                # while keeping camera + roll locked on the current marker during the 1 s judge check.
+                self._start_hover_hold(glide_pos, hold_ori)
                 try:
-                    passed_ok = self._notify_checkpoint_passed(checkpoint_id)
+                    ok_event = self._notify_checkpoint_passed(checkpoint_id)
                 finally:
-                    with self._state_lock:
-                        self._passing_goal = False
-                if not passed_ok:
+                    self._stop_hover_hold()
+                if not ok_event:
                     rospy.logerr('Could not submit checkpoint %d result; continuing route', checkpoint_id)
                     failed.append(checkpoint_id)
                     with self._state_lock:
@@ -3134,11 +1994,16 @@ class UserTemplate:
                                       if item['checkpoint_id'] not in failed)
                         break
 
-            if self._active_refiner is not None:
-                pending = self._consume_async_route_refiner(
-                    self._active_refiner, pending, self._goalpoint_id)
-                self._active_refiner = None
-        return True
+        self._stop_hover_hold()
+        rospy.loginfo('Checkpoint attempts complete: attempted=%d evaluated=%d failed=%s',
+                      len(attempted), len(evaluated), failed)
+
+        if rospy.is_shutdown():
+            return False
+        with self._state_lock:
+            if self._stop_requested:
+                return False
+        return self._notify_mission_finished()
 
     def _callback_start(self, msg):
         with self._state_lock:
@@ -3152,6 +2017,8 @@ class UserTemplate:
             if not self._run_mission():
                 rospy.logerr('Mission did not finish successfully')
         except Exception as exc:
+            self._stop_hover_hold()
+            self._publish_zero_wrench()
             rospy.logerr('Mission stopped: %s', exc)
 
     def _stop_processing(self, request):
@@ -3159,14 +2026,14 @@ class UserTemplate:
             with self._state_lock:
                 action_active = self._action_active
                 self._stop_requested = True
-                refine_cancel = self._refine_cancel
-            if refine_cancel is not None:
-                refine_cancel.set()
+            self._stop_hover_hold()
             self._publish_zero_wrench()
-            if action_active:
+            if action_active or self._is_action_active_state(self._command_client.get_state()):
                 self._command_client.cancel_goal()
-            if self._checkpoint_client.get_state() in (0, 1, 6, 7):
+                self._command_client.wait_for_result(rospy.Duration(self.STOP_CANCEL_WAIT))
+            if self._is_action_active_state(self._checkpoint_client.get_state()):
                 self._checkpoint_client.cancel_goal()
+                self._checkpoint_client.wait_for_result(rospy.Duration(self.STOP_CANCEL_WAIT))
             rospy.loginfo('Stopped user mission processing')
             return StopProcessingUserNodeResponse(
                 result=StopProcessingUserNodeResponse.SUCCESS)

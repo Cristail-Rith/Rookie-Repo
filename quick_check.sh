@@ -37,6 +37,15 @@ class RosTime:
 rospy = types.ModuleType('rospy')
 rospy.Time = type('Time', (), {'now': staticmethod(lambda: RosTime(sim_t[0]))})
 rospy.Duration = lambda d: d
+class SimTimer:
+    active = []
+    def __init__(self, period, callback):
+        self.period, self.callback = period, callback
+        self.next_tick = sim_t[0] + period
+        self.active.append(self)
+    def shutdown(self):
+        self.active.remove(self)
+rospy.Timer = SimTimer
 rospy.wait_for_service = lambda *a, **kw: None
 for attr in ('Publisher', 'Subscriber', 'Service', 'ServiceProxy', 'init_node',
              'set_param', 'loginfo', 'logwarn', 'logerr'):
@@ -100,7 +109,9 @@ plat = types.ModuleType('platform_msgs.msg')
 plat.UserLogic = object
 platsrv = types.ModuleType('platform_msgs.srv')
 platsrv.StopProcessingUserNode = object
-platsrv.StopProcessingUserNodeResponse = type('Resp', (), {'SUCCESS': 0, 'ERROR': 1})
+platsrv.StopProcessingUserNodeResponse = make_msg_cls('Resp')
+platsrv.StopProcessingUserNodeResponse.SUCCESS = 0
+platsrv.StopProcessingUserNodeResponse.ERROR = 1
 sys.modules['platform_msgs'] = types.ModuleType('platform_msgs')
 sys.modules['platform_msgs.msg'] = plat
 sys.modules['platform_msgs.srv'] = platsrv
@@ -168,6 +179,8 @@ class SimState:
     max_speed = 0.0
     max_omega = 0.0
     max_fan = 0.0
+    prev_fans = [0.0] * 8
+    max_step = 0.0
     last_wrench = None
 
 sim = SimState()
@@ -199,6 +212,11 @@ class SimPub:
         tb = (msg.wrench.torque.x, msg.wrench.torque.y, msg.wrench.torque.z)
         sim.last_wrench = (fb, tb)
         fj = UserTemplate._fan_forces(fb, tb)
+        if any(fj):  # Explicit zero-wrench stops must cut thrust immediately.
+            step = max(abs(a - b) for a, b in zip(fj, sim.prev_fans))
+            sim.max_step = max(sim.max_step, step)
+            assert step <= node.WRENCH_FAN_SLEW * dt + 1e-9, f'Fan step: {step}'
+        sim.prev_fans = fj
         sim.max_fan = max(sim.max_fan, max(fj))
         assert max(fj) <= node.WRENCH_FAN_TOTAL_LIMIT + 1e-9, f'Fan exceeded safe limit: {max(fj):.4f}'
         sim.cur_fb = fb
@@ -229,6 +247,10 @@ def integrate_step(dt_wall, rtf, noisy=True):
         sim.max_omega = max(sim.max_omega, om)
     sim.nav_buf = sim.nav_buf[1:] + [(sim.pos[:], sim.quat[:], sim.vel[:], sim.omega[:])]
     push_nav(noisy=noisy)
+    for timer in list(SimTimer.active):
+        if sim_t[0] >= timer.next_tick - 1e-9:
+            timer.next_tick += timer.period
+            timer.callback(None)
     wall_t[0] += dt_wall
 
 node._wrench_publisher = SimPub()
@@ -293,7 +315,7 @@ try:
         f"  PASS RTF=1.0 ({len(route)} cps): sim_time={sim_elapsed:.1f}s (route_est={est_route:.1f}s) | "
         f"max_v={sim.max_speed:.3f} m/s (cap={node.LINEAR_MAX_SPEED:.2f}) | "
         f"max_w={sim.max_omega:.3f} rad/s | max_fan={sim.max_fan:.4f} N | "
-        f"max_overshoot={max_overshoot:.4f} m | min_level={worst_lv}/3"
+        f"max_fan_step={sim.max_step:.4f} N | max_overshoot={max_overshoot:.4f} m | min_level={worst_lv}/3"
     )
 
     # Full mission test under slow ARM64 Web Simulator clock (RTF=0.50: 300s mission > 300 wall s)
@@ -317,12 +339,23 @@ try:
     web_sim_elapsed = sim_t[0] - 500.0
     web_wall_elapsed = wall_t[0] - 2000.0
     assert ok_web, "Web Simulator RTF=0.50 mission failed"
+    assert not SimTimer.active, 'Checkpoint hold still active after mission'
     assert len(evaluated_web) == len(cps), f"Expected all {len(cps)} cps at RTF=0.50, got {len(evaluated_web)}: {evaluated_web}"
     assert evaluated_web[-1][0] == raw.get('goalpoint_id', evaluated_web[-1][0])
     assert [cid for cid, _ in evaluated_web] == [c['checkpoint_id'] for c in route], (
         f"Mission execution order mismatch: {[cid for cid, _ in evaluated_web]} vs {[c['checkpoint_id'] for c in route]}"
     )
     assert min(lv for _, lv in evaluated_web) == 3, f"Sub-Lv3 on RTF=0.50: {evaluated_web}"
+    hold = node._start_checkpoint_hold(route[-1])
+    for _ in range(10):
+        integrate_step(dt, rtf_mode[0])
+    assert hold.next_tick > sim_t[0] and any(sim.prev_fans)
+    assert node._stop_processing(None).result == platsrv.StopProcessingUserNodeResponse.SUCCESS
+    assert not any(sim.prev_fans), 'Stop did not immediately cut active hover thrust'
+    integrate_step(dt * 2, rtf_mode[0])
+    hold.shutdown()
+    node._publish_wrench((0.1, 0.0, 0.0), (0.0, 0.0, 0.0))
+    assert not any(sim.prev_fans), 'Late command restored thrust after stop'
     print(
         f"  PASS RTF=0.50 WebSim ({len(evaluated_web)}/{len(cps)} cps): "
         f"sim_time={web_sim_elapsed:.1f}s (wall={web_wall_elapsed:.1f}s) | min_level=3/3"
@@ -629,6 +662,8 @@ int main() {
         double omega[3] = {0.0, 0.0, 0.0};
         geometry_msgs::WrenchStamped last_w;
         double max_v = 0.0, max_w = 0.0, max_fan = 0.0;
+        std::array<double, 8> prev_fans{};
+        double max_step = 0.0;
     } sim;
     sim.quat.w = 1.0;
 
@@ -658,6 +693,14 @@ int main() {
         const double mf = *std::max_element(fj.begin(), fj.end());
         sim.max_fan = std::max(sim.max_fan, mf);
         assert(mf <= kWrenchFanTotalLimit + 1e-9);
+        if (mf > 0.0) {
+            for (std::size_t i = 0; i < fj.size(); ++i) {
+                const double step = std::fabs(fj[i] - sim.prev_fans[i]);
+                sim.max_step = std::max(sim.max_step, step);
+                assert(step <= kWrenchFanSlew * kWrenchControlDt + 1e-9);
+            }
+        }
+        sim.prev_fans = fj;
         const auto fw = rotateVector(fb, sim.quat);
         for (int i = 0; i < 3; ++i) {
             sim.vel[i] += (fw[i] / kBodyMass) * kWrenchControlDt;
@@ -734,15 +777,20 @@ int main() {
     assert(r_cycle.size() == 4 && r_cycle[1].id == 10 && r_cycle[3].id == 12);
     assert((r_cycle[0].id == 7 && r_cycle[2].id == 9) || (r_cycle[0].id == 9 && r_cycle[2].id == 7));
 
-    sim.last_w.wrench.force.x = 0.04;
+    node.publishWrench({{0.1, 0.0, 0.0}}, {{0.0, 0.0, 0.001}});
+    assert(sim.last_w.wrench.force.x > 0.0 && sim.last_w.wrench.torque.z > 0.0);
     platform_msgs::StopProcessingUserNode::Request req;
     platform_msgs::StopProcessingUserNode::Response resp;
     assert(node.stopProcessing(req, resp));
     assert(sim.last_w.wrench.force.x == 0.0);
+    assert(sim.last_w.wrench.torque.z == 0.0);
+    ros::sim_now_s() += kWrenchControlDt;
+    node.publishWrench({{0.1, 0.0, 0.0}}, {{0.0, 0.0, 0.001}});
+    assert(sim.last_w.wrench.force.x == 0.0 && sim.last_w.wrench.torque.z == 0.0);
 
     std::cout << "  PASS C++ 6-DOF leg=" << elapsed << "s | max_v=" << sim.max_v
               << " m/s | max_w=" << sim.max_w << " rad/s | max_fan=" << sim.max_fan
-              << " N | cp9={" << est.details << "} | cp12={" << est12.details << "}\n";
+              << " N | max_fan_step=" << sim.max_step << " N | cp9={" << est.details << "} | cp12={" << est12.details << "}\n";
     return 0;
 }
 EOF

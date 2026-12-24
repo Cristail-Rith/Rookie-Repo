@@ -2,7 +2,7 @@
 <launch>
 
   <arg name="checkpoint_source_path" default="/tmp/share/logs/latest/cheat_sheet.json" />
-  <arg name="team_user_script" default="user_template.py" />
+  <arg name="team_user_script" default="user_template_node" />
 
   <!--
     C++ user implementation:

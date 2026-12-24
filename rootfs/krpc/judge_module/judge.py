@@ -893,14 +893,7 @@ class Referee():
 
     goal_checkpoint_id = self._goal_rule.get("checkpoint_id")
     checkpoint_key = str(goal_checkpoint_id)
-    existing_detail = self.judge_state["checkpoints"].get(checkpoint_key)
-    if isinstance(existing_detail, dict) and existing_detail.get("success", False):
-      success = True
-      reason = "goal checkpoint previously passed"
-      detail = copy.deepcopy(existing_detail)
-      detail["previously_passed"] = True
-      detail["evaluated_at_finish"] = False
-    elif self.get_checkpoint_rule(goal_checkpoint_id) is None:
+    if self.get_checkpoint_rule(goal_checkpoint_id) is None:
       success = False
       reason = "goal checkpoint_id is not configured or unknown"
       detail = {"goal_checkpoint_id": goal_checkpoint_id}
@@ -908,7 +901,6 @@ class Referee():
       success, reason, detail = self.evaluate_checkpoint_navigation(goal_checkpoint_id)
       detail = detail if isinstance(detail, dict) else {"reason": reason}
       detail["goal_checkpoint_id"] = goal_checkpoint_id
-      detail["previously_passed"] = False
       detail["evaluated_at_finish"] = True
       if success:
         self.judge_state["checkpoints"][checkpoint_key] = detail
